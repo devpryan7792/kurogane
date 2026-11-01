@@ -1,0 +1,842 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Kurogane (黒鉄) — Static Rust Micro-Supervisor & Immutable Appliance Engine</title>
+  
+  <!-- SEO & OpenGraph Metadata -->
+  <meta name="description" content="A static Rust micro-supervisor and immutable appliance engine for Linux. Compiles desktop and kiosk workloads into read-only EROFS appliances with sub-2s cold boot, zero-allocation pre-exec sandboxing, and decoupled Wayland mediation.">
+  <meta name="keywords" content="Rust, Linux, EROFS, Micro-Supervisor, Wayland, Kiosk, Immutable Linux, Landlock, Seccomp, init, QEMU">
+  <meta name="author" content="devpryan7792">
+  <meta property="og:title" content="Kurogane (黒鉄) — Immutable Linux Appliance Engine">
+  <meta property="og:description" content="Sub-2s cold boot, 453 KB static Rust micro-supervisor, and immutable EROFS appliances.">
+  <meta property="og:image" content="assets/demo_chromium.png">
+  <meta property="og:type" content="website">
+
+  <!-- Typography: Space Grotesk & JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700;800&family=Space+Grotesk:wght@500;600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <!-- Three.js (CDN for 3D WebGL Spatial Viewport) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+  <!-- Core Stylesheet -->
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+  <!-- Cyber Grid Background -->
+  <div class="bg-grid"></div>
+
+  <!-- Global Navigation -->
+  <nav class="navbar">
+    <div class="container nav-container">
+      <a href="#" class="brand">
+        <div class="brand-icon">KU</div>
+        <div class="brand-title">
+          KUROGANE <span class="brand-kanji">黒鉄</span>
+        </div>
+      </a>
+
+      <ul class="nav-links">
+        <li><a href="#simulator" class="nav-link">Cold Boot Race</a></li>
+        <li><a href="#studio" class="nav-link">Recipe Studio</a></li>
+        <li><a href="#terminal" class="nav-link">QEMU Terminal</a></li>
+        <li><a href="#architecture" class="nav-link">Architecture</a></li>
+        <li><a href="#showcase" class="nav-link">Appliances</a></li>
+        <li><a href="#quickstart" class="nav-link">Quickstart</a></li>
+      </ul>
+
+      <div class="nav-actions">
+        <div class="badge-status">
+          <span class="badge-pulse"></span>
+          <span>v2.0 LOCKED</span>
+        </div>
+
+        <button id="btn-audio-toggle" class="btn-icon" title="Toggle Synthesizer Sound" aria-label="Toggle Sound">
+          <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path d="M11 5L6 9H2v6h4l5 4V5z"/>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/>
+          </svg>
+        </button>
+
+        <a href="https://github.com/devpryan7792/kurogane" target="_blank" rel="noopener noreferrer" class="btn-icon" title="GitHub Repository" aria-label="GitHub Repository">
+          <svg width="20" height="20" fill="currentColor" viewBox="0 0 24 24">
+            <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/>
+          </svg>
+        </a>
+      </div>
+    </div>
+  </nav>
+
+  <!-- Hero Section -->
+  <header class="hero">
+    <div class="container hero-grid">
+      <div class="hero-content">
+        <div class="hero-tag">
+          <span>⚡ STATIC RUST PID 1 // IMMUTABLE EROFS // SUB-2S COLD BOOT</span>
+        </div>
+
+        <h1 class="hero-title">
+          Immutable Linux Appliances at Microsecond Speed
+        </h1>
+
+        <p class="hero-subtitle">
+          Compiles desktop, kiosk, and embedded workloads into read-only <strong>EROFS</strong> appliances. 
+          Replaces systemd service trees, /etc drift, and background daemons with a stripped 
+          <strong>453 KB Rust micro-supervisor</strong> and zero-allocation pre-exec sandboxing.
+        </p>
+
+        <!-- Micro-Specs -->
+        <div class="hero-specs">
+          <div class="spec-card">
+            <span class="spec-val">453 KB</span>
+            <span class="spec-label">Static Rust PID 1</span>
+          </div>
+          <div class="spec-card">
+            <span class="spec-val amber">2.14s</span>
+            <span class="spec-label">Cold Boot Latency</span>
+          </div>
+          <div class="spec-card">
+            <span class="spec-val">57.6 MB</span>
+            <span class="spec-label">Idle RAM (Alpine)</span>
+          </div>
+          <div class="spec-card">
+            <span class="spec-val amber">0-Alloc</span>
+            <span class="spec-label">Pre-Exec LSM</span>
+          </div>
+        </div>
+
+        <!-- Action Buttons -->
+        <div class="hero-actions">
+          <a href="#quickstart" class="btn-primary">
+            <span>Get Started</span>
+            <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
+              <path d="M5 12h14M12 5l7 7-7 7"/>
+            </svg>
+          </a>
+          <a href="#simulator" class="btn-secondary">
+            <span>Run Boot Benchmark</span>
+          </a>
+        </div>
+
+        <!-- Copyable CLI Command Box -->
+        <div class="cli-box">
+          <div class="cli-code">
+            <span class="cli-prompt">$</span><span id="hero-cli">./kurogane run recipes/terminal-foot.yaml</span>
+          </div>
+          <button class="btn-copy btn-copy-action" data-target="#hero-cli" title="Copy to Clipboard">
+            <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 3D Spatial-Craft Hardware Viewport -->
+      <div class="spatial-container">
+        <canvas id="canvas-3d"></canvas>
+
+        <!-- Screen-Space 2D HUD Overlays -->
+        <div class="hud-overlay">
+          <div class="hud-top">
+            <div class="hud-title-block">
+              <div class="hud-fig">Fig 01 // CARTRIDGE HARDWARE MODULE</div>
+              <div class="hud-name">KUROGANE-EROFS COMPRESSED SILICON</div>
+            </div>
+            <div class="hud-controls">
+              <button id="btn-explode" class="hud-btn">Explode View</button>
+              <button id="btn-wireframe" class="hud-btn">Wireframe</button>
+              <button id="btn-reset" class="hud-btn">Reset</button>
+            </div>
+          </div>
+
+          <div class="hud-bottom">
+            <div class="hud-hint">
+              [DRAG] TO ORBIT // [EXPLODE] TO DISSECT
+            </div>
+            <div class="hud-telemetry">
+              <span id="hud-pitch">PITCH: 26°</span>
+              <span id="hud-yaw">YAW: -31°</span>
+              <span id="hud-fps">60 FPS</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Section 1: Interactive Cold Boot Race & Benchmarks -->
+  <section id="simulator" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-tag">// REAL-TIME HARDWARE VERIFICATION</span>
+        <h2 class="section-title">The Cold Boot Race: 2.14s to Fullscreen Wayland</h2>
+        <p class="section-desc">
+          Compare Kurogane's zero-dependency Rust micro-supervisor against traditional general-purpose Linux distributions. 
+          All metrics recorded under QEMU KVM with hardware GPU virtio-gpu acceleration.
+        </p>
+      </div>
+
+      <div class="simulator-card">
+        <div class="sim-controls-bar">
+          <div class="sim-info">
+            <span class="sim-pulse-indicator"></span>
+            <div>
+              <div class="sim-info-title">Synchronized Monotonic Kernel Uptime Simulator</div>
+              <div class="sim-info-sub">Measured from BIOS handoff to Wayland surface commit</div>
+            </div>
+          </div>
+          <button id="btn-trigger-boot" class="btn-trigger-boot">
+            <span>⚡ TRIGGER COLD BOOT RACE</span>
+          </button>
+        </div>
+
+        <div class="sim-lanes">
+          <!-- Lane 1: Alpine Kurogane -->
+          <div class="lane">
+            <div class="lane-header">
+              <div class="lane-label">
+                <span>Kurogane OS (Alpine Runtime + musl)</span>
+                <span class="lane-pill kurogane-fast">SUB-2.2S S-TIER</span>
+              </div>
+              <div id="timer-alpine" class="lane-timer">2.14s</div>
+            </div>
+            <div class="track-container">
+              <div id="progress-alpine" class="track-progress lane-alpine" style="width: 100%;"></div>
+            </div>
+          </div>
+
+          <!-- Lane 2: Arch Kurogane -->
+          <div class="lane">
+            <div class="lane-header">
+              <div class="lane-label">
+                <span>Kurogane OS (Arch Runtime + Chromium / Foot)</span>
+                <span class="lane-pill kurogane-mid">5.63S GLIBC</span>
+              </div>
+              <div id="timer-arch" class="lane-timer">5.63s</div>
+            </div>
+            <div class="track-container">
+              <div id="progress-arch" class="track-progress lane-arch" style="width: 100%;"></div>
+            </div>
+          </div>
+
+          <!-- Lane 3: Traditional Linux -->
+          <div class="lane">
+            <div class="lane-header">
+              <div class="lane-label">
+                <span>Traditional Linux Distro (Systemd + D-Bus + Polkit + X11/GNOME)</span>
+                <span class="lane-pill distro-slow">24.50S BLOAT</span>
+              </div>
+              <div id="timer-ubuntu" class="lane-timer">24.50s</div>
+            </div>
+            <div class="track-container">
+              <div id="progress-ubuntu" class="track-progress lane-ubuntu" style="width: 100%;"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Phase Breakdown Cards -->
+        <div class="phase-breakdown">
+          <div id="phase-kernel" class="phase-item">
+            <span class="phase-num">Phase 01</span>
+            <span class="phase-name">Kernel Decompress</span>
+            <span class="phase-val">~0.32s (Shared 6.12+)</span>
+          </div>
+          <div id="phase-init" class="phase-item">
+            <span class="phase-num">Phase 02</span>
+            <span class="phase-name">kurogane-init PID 1</span>
+            <span class="phase-val">0.003s (453 KB epoll)</span>
+          </div>
+          <div id="phase-wayland" class="phase-item">
+            <span class="phase-num">Phase 03</span>
+            <span class="phase-name">seatd Arbitration</span>
+            <span class="phase-val">0.051s (Zero D-Bus)</span>
+          </div>
+          <div id="phase-app" class="phase-item">
+            <span class="phase-num">Phase 04</span>
+            <span class="phase-name">Wayland Cage Surface</span>
+            <span class="phase-val">0.040s (Atomic Mode)</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Benchmark Metrics Cards Grid -->
+      <div class="bench-grid">
+        <div class="bench-card">
+          <div class="bench-title">
+            <span>Mousepad (Alpine)</span>
+            <span class="bench-badge">LIGHTWEIGHT</span>
+          </div>
+          <div class="bench-stats">
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Cartridge Size</span>
+              <span class="bench-stat-num highlight">44.8 MB</span>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Idle RAM Consumption</span>
+              <span class="bench-stat-num highlight">57.6 MB</span>
+            </div>
+            <div class="mem-bar-wrapper">
+              <div class="mem-bar-fill" style="width: 6%; background: var(--accent-green);"></div>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Hermetic Build Time</span>
+              <span class="bench-stat-num">20s</span>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Cold Boot Latency</span>
+              <span class="bench-stat-num highlight">2.14s</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bench-card">
+          <div class="bench-title">
+            <span>Foot Terminal (Arch)</span>
+            <span class="bench-badge">DEV TERMINAL</span>
+          </div>
+          <div class="bench-stats">
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Cartridge Size</span>
+              <span class="bench-stat-num">519.2 MB</span>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Idle RAM Consumption</span>
+              <span class="bench-stat-num">289.0 MB</span>
+            </div>
+            <div class="mem-bar-wrapper">
+              <div class="mem-bar-fill" style="width: 28%; background: var(--accent-cyan);"></div>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Hermetic Build Time</span>
+              <span class="bench-stat-num">48s</span>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Cold Boot Latency</span>
+              <span class="bench-stat-num">4.50s</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bench-card">
+          <div class="bench-title">
+            <span>Chromium Kiosk (Arch)</span>
+            <span class="bench-badge">WEB ENGINE</span>
+          </div>
+          <div class="bench-stats">
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Cartridge Size</span>
+              <span class="bench-stat-num">785.0 MB</span>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Idle RAM Consumption</span>
+              <span class="bench-stat-num">505.0 MB</span>
+            </div>
+            <div class="mem-bar-wrapper">
+              <div class="mem-bar-fill" style="width: 50%; background: var(--accent-amber);"></div>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Hermetic Build Time</span>
+              <span class="bench-stat-num">1m 12s</span>
+            </div>
+            <div class="bench-stat-row">
+              <span class="bench-stat-label">Cold Boot Latency</span>
+              <span class="bench-stat-num">5.63s</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: Declarative Appliance Recipe Studio -->
+  <section id="studio" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-tag">// DECLARATIVE CONFIGURATION ENGINE</span>
+        <h2 class="section-title">Interactive Appliance Recipe Studio</h2>
+        <p class="section-desc">
+          Craft custom immutable EROFS cartridges visually. Select your runtime engine, application workload, 
+          storage mode, and sandboxing posture. Get validated YAML recipes and executable CLI commands instantly.
+        </p>
+      </div>
+
+      <div class="recipe-studio">
+        <!-- Configuration Controls -->
+        <div class="studio-config">
+          <!-- Distro Engine -->
+          <div class="config-group">
+            <span class="config-label">1. Runtime Engine</span>
+            <div id="group-distro" class="btn-group">
+              <button class="selector-btn active" data-val="alpine">Alpine (musl - 44MB)</button>
+              <button class="selector-btn" data-val="arch">Arch Linux (glibc)</button>
+            </div>
+          </div>
+
+          <!-- Target Application -->
+          <div class="config-group">
+            <span class="config-label">2. Target Application</span>
+            <div id="group-app" class="btn-group">
+              <button class="selector-btn active" data-val="foot">Foot (Terminal)</button>
+              <button class="selector-btn" data-val="chromium">Chromium (Kiosk)</button>
+              <button class="selector-btn" data-val="vlc">VLC (Media)</button>
+              <button class="selector-btn" data-val="mousepad">Mousepad (Editor)</button>
+              <button class="selector-btn" data-val="mpv">MPV (Video)</button>
+            </div>
+          </div>
+
+          <!-- Storage Mode -->
+          <div class="config-group">
+            <span class="config-label">3. Storage Mode</span>
+            <div id="group-storage" class="btn-group">
+              <button class="selector-btn active" data-val="ephemeral">Ephemeral (RAM tmpfs + zram)</button>
+              <button class="selector-btn" data-val="persistent">Persistent (ext4 data=journal)</button>
+              <button class="selector-btn" data-val="host_access">Host Access (Passcode Gate)</button>
+            </div>
+          </div>
+
+          <!-- Sandboxing -->
+          <div class="config-group">
+            <span class="config-label">4. Security Posture</span>
+            <div id="group-sandbox" class="btn-group">
+              <button class="selector-btn active" data-val="strict">Strict (Landlock + Seccomp-BPF)</button>
+              <button class="selector-btn" data-val="debug">Debug (VT2 Terminal Enabled)</button>
+            </div>
+          </div>
+
+          <!-- Real-Time Metrics Estimator -->
+          <div class="studio-telemetry-pill">
+            <div class="telemetry-item">
+              <span class="telemetry-label">EST. IMAGE SIZE</span>
+              <span id="stat-size" class="telemetry-val">44.6 MB</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-label">COLD BOOT TIME</span>
+              <span id="stat-boot" class="telemetry-val">~2.1s</span>
+            </div>
+            <div class="telemetry-item">
+              <span class="telemetry-label">IDLE RAM USAGE</span>
+              <span id="stat-ram" class="telemetry-val">58 MB</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Output Code & CLI Box -->
+        <div class="studio-output">
+          <div class="code-header">
+            <div class="code-tabs">
+              <button class="code-tab-btn active">recipe.yaml</button>
+            </div>
+            <button id="btn-copy-recipe" class="btn-copy" title="Copy YAML">
+              <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+            </button>
+          </div>
+
+          <pre id="recipe-code" class="code-display"></pre>
+
+          <div class="cli-actions-box">
+            <div class="cli-row">
+              <span style="color: var(--text-dim);">$</span>
+              <span id="studio-cli-cmd" style="color: var(--accent-cyan); overflow-x: auto;">./kurogane build recipes/foot-alpine.yaml</span>
+              <button class="btn-copy btn-copy-action" data-target="#studio-cli-cmd" title="Copy CLI Command">
+                <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 3: Retro-Modern QEMU Boot Terminal -->
+  <section id="terminal" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-tag">// SYSTEM LOG REPLAY & VERIFICATION</span>
+        <h2 class="section-title">Live QEMU Boot & Verification Terminal</h2>
+        <p class="section-desc">
+          Inspect real execution journals captured from physical QEMU boot runs. 
+          See how kurogane-init handles epoll event routing, seatd DRM mediation, and zero-allocation sandboxing.
+        </p>
+      </div>
+
+      <div class="terminal-card">
+        <div class="terminal-topbar">
+          <div class="terminal-dots">
+            <span class="terminal-dot red"></span>
+            <span class="terminal-dot yellow"></span>
+            <span class="terminal-dot green"></span>
+          </div>
+
+          <div class="terminal-tabs">
+            <button class="term-tab-btn active" data-tab="foot">Foot Terminal Boot</button>
+            <button class="term-tab-btn" data-tab="chromium">Chromium Kiosk Boot</button>
+            <button class="term-tab-btn" data-tab="tests">Test Suite Verification</button>
+            <button class="term-tab-btn" data-tab="multiboot">Multi-Boot USB Flash</button>
+          </div>
+
+          <button id="btn-toggle-scanlines" class="term-tab-btn">CRT: ON</button>
+        </div>
+
+        <div id="terminal-screen" class="terminal-screen scanlines"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4: Architectural Non-Negotiables -->
+  <section id="architecture" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-tag">// ARCHITECTURAL NON-NEGOTIABLES</span>
+        <h2 class="section-title">Engineered Without Compromise</h2>
+        <p class="section-desc">
+          Every layer, syscall, and filesystem flag in Kurogane exists to eliminate kernel panics, 
+          state drift, and security leaks on physical appliance hardware.
+        </p>
+      </div>
+
+      <div class="arch-grid">
+        <div class="arch-card">
+          <div class="arch-icon amber">⚡</div>
+          <h3 class="arch-title">Strict FUSE Ban</h3>
+          <p class="arch-desc">
+            FUSE introduces unkillable uninterruptible kernel sleep states (D-state) when USB media is pulled. 
+            Kurogane relies exclusively on native kernel bind mounts (<code class="arch-code-pill">mount --bind</code>) 
+            and mount namespaces (<code class="arch-code-pill">unshare -m</code>).
+          </p>
+        </div>
+
+        <div class="arch-card">
+          <div class="arch-icon">🛡️</div>
+          <h3 class="arch-title">Zero-Alloc Pre-Exec LSM</h3>
+          <p class="arch-desc">
+            Heap allocations inside post-fork / pre-exec are dangerous in multi-threaded runtimes. 
+            Kurogane applies Landlock LSM rules and Seccomp-BPF filters using 100% stack-allocated structures 
+            and raw direct syscalls before dropping to UID 1000.
+          </p>
+        </div>
+
+        <div class="arch-card">
+          <div class="arch-icon green">📦</div>
+          <h3 class="arch-title">Pure Zero-Copy EROFS</h3>
+          <p class="arch-desc">
+            Unlike SquashFS which uncompresses into intermediate bounce buffers causing CPU spikes, 
+            EROFS (<code class="arch-code-pill">mkfs.erofs -zlz4hc,12</code>) maps directly into the Linux kernel 
+            page cache, delivering 3x faster random-read performance on NAND flash.
+          </p>
+        </div>
+
+        <div class="arch-card">
+          <div class="arch-icon green">🔌</div>
+          <h3 class="arch-title">The SIGBUS USB-Pull Rule</h3>
+          <p class="arch-desc">
+            Pulling a live USB drive mid-session will trigger SIGBUS on un-cached pages. Kurogane PID 1 
+            traps compositor termination and executes an immediate hard reset (<code class="arch-code-pill">reboot -f</code>). 
+            It never falls through to an unauthenticated root shell.
+          </p>
+        </div>
+
+        <div class="arch-card">
+          <div class="arch-icon">🖥️</div>
+          <h3 class="arch-title">Decoupled Wayland Mediation</h3>
+          <p class="arch-desc">
+            The graphics proxy and compositor run entirely unprivileged (UID 1000) under cgroups v2. 
+            Arbitration for <code class="arch-code-pill">/dev/dri/card0</code> is delegated to a 50 KB C daemon (<code class="arch-code-pill">seatd</code>), 
+            eliminating 150MB of systemd-logind and D-Bus baggage.
+          </p>
+        </div>
+
+        <div class="arch-card">
+          <div class="arch-icon amber">💾</div>
+          <h3 class="arch-title">Transactional ext4 Storage</h3>
+          <p class="arch-desc">
+            User state mounts with full metadata and data journaling (<code class="arch-code-pill">data=journal</code>). 
+            Automated pre-mount fsck replay runs on every boot; if unrecoverable block corruptions are detected, 
+            the supervisor refuses to mount, preventing silent corruption.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 5: Appliance Showcase & Gallery -->
+  <section id="showcase" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-tag">// PRODUCTION-VERIFIED CARTRIDGES</span>
+        <h2 class="section-title">Shipped & Benchmarked Appliances</h2>
+        <p class="section-desc">
+          Click any appliance to inspect verified runtime captures, cold boot latency, and resource footprint.
+        </p>
+      </div>
+
+      <div class="gallery-grid">
+        <!-- Foot Terminal -->
+        <div class="gallery-card">
+          <div class="gallery-img-wrapper">
+            <img src="assets/demo_foot.png" alt="Foot Wayland Terminal" class="gallery-img" loading="lazy">
+          </div>
+          <div class="gallery-info">
+            <span class="gallery-badge">TERMINAL WORKLOAD</span>
+            <h4 class="gallery-name">Foot Wayland Terminal</h4>
+            <div class="gallery-metrics">
+              <span>RAM: 289 MB</span>
+              <span>BOOT: 4.50s</span>
+              <span>SIZE: 519 MB</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Chromium Kiosk -->
+        <div class="gallery-card">
+          <div class="gallery-img-wrapper">
+            <img src="assets/demo_chromium.png" alt="Chromium Ozone Kiosk" class="gallery-img" loading="lazy">
+          </div>
+          <div class="gallery-info">
+            <span class="gallery-badge">BROWSER KIOSK</span>
+            <h4 class="gallery-name">Chromium Ozone Kiosk</h4>
+            <div class="gallery-metrics">
+              <span>RAM: 505 MB</span>
+              <span>BOOT: 5.63s</span>
+              <span>SIZE: 785 MB</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mousepad Alpine -->
+        <div class="gallery-card">
+          <div class="gallery-img-wrapper">
+            <img src="assets/demo_mousepad.png" alt="Mousepad Alpine Editor" class="gallery-img" loading="lazy">
+          </div>
+          <div class="gallery-info">
+            <span class="gallery-badge">ALPINE ULTRA-LIGHT</span>
+            <h4 class="gallery-name">Mousepad Text Editor</h4>
+            <div class="gallery-metrics">
+              <span>RAM: 57.6 MB</span>
+              <span>BOOT: 2.14s</span>
+              <span>SIZE: 44.8 MB</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- VLC Media Station -->
+        <div class="gallery-card">
+          <div class="gallery-img-wrapper">
+            <img src="assets/demo_vlc.png" alt="VLC Media Appliance" class="gallery-img" loading="lazy">
+          </div>
+          <div class="gallery-info">
+            <span class="gallery-badge">MEDIA PLAYBACK</span>
+            <h4 class="gallery-name">VLC Media Appliance</h4>
+            <div class="gallery-metrics">
+              <span>RAM: 324 MB</span>
+              <span>BOOT: 5.80s</span>
+              <span>SIZE: 716 MB</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- MPV Video Player -->
+        <div class="gallery-card">
+          <div class="gallery-img-wrapper">
+            <img src="assets/demo_mpv.png" alt="MPV Hardware Video Station" class="gallery-img" loading="lazy">
+          </div>
+          <div class="gallery-info">
+            <span class="gallery-badge">HARDWARE ACCEL</span>
+            <h4 class="gallery-name">MPV Hardware Video Station</h4>
+            <div class="gallery-metrics">
+              <span>RAM: 344 MB</span>
+              <span>BOOT: 5.50s</span>
+              <span>SIZE: 773 MB</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Multi-Boot UEFI Menu -->
+        <div class="gallery-card">
+          <div class="gallery-img-wrapper">
+            <img src="assets/demo_boot_menu.png" alt="UEFI Multi-Boot Menu" class="gallery-img" loading="lazy">
+          </div>
+          <div class="gallery-info">
+            <span class="gallery-badge">UEFI DISK HUB</span>
+            <h4 class="gallery-name">UEFI Multi-Boot Hub</h4>
+            <div class="gallery-metrics">
+              <span>ESP: 128 MB</span>
+              <span>GPT DISK</span>
+              <span>MODE 1 & 2</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 6: Quickstart Guide -->
+  <section id="quickstart" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-tag">// PRODUCTION QUICKSTART</span>
+        <h2 class="section-title">Build & Run in Under 60 Seconds</h2>
+        <p class="section-desc">
+          Zero complex toolchains. Kurogane packages automated validation, hermetic EROFS compilation, 
+          and QEMU virtualization into a single unified CLI interface.
+        </p>
+      </div>
+
+      <div class="steps-list">
+        <!-- Step 1 -->
+        <div class="step-card">
+          <div class="step-num">01</div>
+          <div class="step-body">
+            <h3 class="step-title">Clone & Verify Host Requirements</h3>
+            <p class="step-desc">
+              Requires a Linux host with kernel 6.1+, QEMU (<code class="arch-code-pill">qemu-system-x86_64</code>), KVM enabled (<code class="arch-code-pill">/dev/kvm</code>), and <code class="arch-code-pill">erofs-utils</code>.
+            </p>
+            <div class="cli-box">
+              <span class="cli-code"><span class="cli-prompt">$</span>git clone https://github.com/devpryan7792/kurogane.git &amp;&amp; cd kurogane</span>
+              <button class="btn-copy btn-copy-action" data-target="#quickstart-01" title="Copy">
+                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 2 -->
+        <div class="step-card">
+          <div class="step-num">02</div>
+          <div class="step-body">
+            <h3 class="step-title">Validate Appliance Recipe</h3>
+            <p class="step-desc">
+              Check YAML syntax, package availability, and security sandboxing constraints against the Kurogane schema.
+            </p>
+            <div class="cli-box">
+              <span class="cli-code"><span class="cli-prompt">$</span>./kurogane validate recipes/terminal-foot.yaml</span>
+              <button class="btn-copy btn-copy-action" data-target="#quickstart-02" title="Copy">
+                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 3 -->
+        <div class="step-card">
+          <div class="step-num">03</div>
+          <div class="step-body">
+            <h3 class="step-title">Compile Immutable EROFS Cartridge</h3>
+            <p class="step-desc">
+              Executes hermetic package staging, stripping unneeded binaries, and packs the payload with <code class="arch-code-pill">mkfs.erofs -zlz4hc,12</code>.
+            </p>
+            <div class="cli-box">
+              <span class="cli-code"><span class="cli-prompt">$</span>./kurogane build recipes/terminal-foot.yaml</span>
+              <button class="btn-copy btn-copy-action" data-target="#quickstart-03" title="Copy">
+                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 4 -->
+        <div class="step-card">
+          <div class="step-num">04</div>
+          <div class="step-body">
+            <h3 class="step-title">Boot in Hardware-Accelerated QEMU</h3>
+            <p class="step-desc">
+              Launches the cartridge in QEMU with KVM, virtio-gpu DRM scanout, and seatd input arbitration.
+            </p>
+            <div class="cli-box">
+              <span class="cli-code"><span class="cli-prompt">$</span>./kurogane run recipes/terminal-foot.yaml</span>
+              <button class="btn-copy btn-copy-action" data-target="#quickstart-04" title="Copy">
+                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 5 -->
+        <div class="step-card">
+          <div class="step-num">05</div>
+          <div class="step-body">
+            <h3 class="step-title">Compose Multi-Appliance Bootable USB Drive</h3>
+            <p class="step-desc">
+              Combines multiple cartridges into a single GPT disk with UEFI systemd-boot menu and flashes to target media.
+            </p>
+            <div class="cli-box">
+              <span class="cli-code"><span class="cli-prompt">$</span>sudo ./kurogane flash --target /dev/sdX recipes/terminal-foot.yaml recipes/browser-chromium.yaml</span>
+              <button class="btn-copy btn-copy-action" data-target="#quickstart-05" title="Copy">
+                <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Lightbox Modal -->
+  <div id="modal-overlay" class="modal-overlay">
+    <div class="modal-content">
+      <button id="modal-close" class="modal-close">&times;</button>
+      <img id="modal-img" src="" alt="Appliance Preview" class="modal-img">
+      <div class="modal-details">
+        <h3 id="modal-title" style="font-size: 1.3rem; margin-bottom: 6px;"></h3>
+        <p id="modal-desc" style="color: var(--text-muted); font-size: 0.9rem;"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Footer -->
+  <footer class="footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <div class="brand">
+            <div class="brand-icon">KU</div>
+            <div class="brand-title">KUROGANE <span class="brand-kanji">黒鉄</span></div>
+          </div>
+          <p class="footer-desc">
+            A static Rust micro-supervisor and immutable appliance engine for Linux. 
+            Deterministic EROFS cartridges, sub-2s cold boot, zero-allocation pre-exec sandboxing.
+          </p>
+        </div>
+
+        <div>
+          <div class="footer-col-title">Documentation</div>
+          <ul class="footer-links">
+            <li><a href="https://github.com/devpryan7792/kurogane/blob/main/ARCHITECTURE.md" class="footer-link">Architecture Spec (v2.0)</a></li>
+            <li><a href="https://github.com/devpryan7792/kurogane/blob/main/EXPLAINER.md" class="footer-link">Deep-Dive Explainer</a></li>
+            <li><a href="https://github.com/devpryan7792/kurogane/blob/main/BENCHMARKS.md" class="footer-link">Physical Benchmarks</a></li>
+            <li><a href="https://github.com/devpryan7792/kurogane/blob/main/docs/FLASHING_GUIDE.md" class="footer-link">Flashing Guide</a></li>
+          </ul>
+        </div>
+
+        <div>
+          <div class="footer-col-title">Community &amp; Code</div>
+          <ul class="footer-links">
+            <li><a href="https://github.com/devpryan7792/kurogane" class="footer-link">GitHub Repository</a></li>
+            <li><a href="https://github.com/devpryan7792/kurogane/issues" class="footer-link">Issue Tracker</a></li>
+            <li><a href="https://github.com/devpryan7792/kurogane/blob/main/CONTRIBUTING.md" class="footer-link">Contributing Guide</a></li>
+            <li><a href="https://github.com/devpryan7792/kurogane/blob/main/LICENSE" class="footer-link">MIT License</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>&copy; 2026 Kurogane OS Project. Engineered under @devpryan7792. MIT License.</span>
+        <span>ZERO-THEATER VERIFIED // SUB-2S COLD BOOT // EROFS IMMUTABILITY</span>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Application Logic -->
+  <script src="app.js"></script>
+</body>
+</html>

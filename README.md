@@ -8,6 +8,7 @@ Compiles desktop and kiosk workloads into read-only EROFS appliances with sub-2s
 [![CI](https://github.com/devpryan7792/kurogane/actions/workflows/ci.yml/badge.svg)](https://github.com/devpryan7792/kurogane/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-orange.svg)](https://www.rust-lang.org)
+[![Interactive Portal](https://img.shields.io/badge/Website-Interactive_Portal-00f0ff.svg)](https://devpryan7792.github.io/kurogane/)
 
 <br />
 
@@ -15,7 +16,7 @@ Compiles desktop and kiosk workloads into read-only EROFS appliances with sub-2s
 
 <br />
 
-[Quickstart](#quickstart) • [Architecture](#architecture) • [Appliance Recipes](#appliance-recipes) • [Benchmarks](#benchmarks) • [Verification](#verification)
+[Interactive Web Portal](https://devpryan7792.github.io/kurogane/) • [Quickstart](#quickstart) • [Architecture](#architecture) • [Appliance Recipes](#appliance-recipes) • [Benchmarks](#benchmarks) • [Verification](#verification)
 
 </div>
 
