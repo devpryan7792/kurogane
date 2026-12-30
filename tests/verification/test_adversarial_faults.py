@@ -20,9 +20,7 @@ INIT_BIN = REPO_ROOT / "crates" / "kurogane-init" / "target" / "release" / "kuro
 
 def test_single_threaded_invariant():
     print("==> [Layer 4 / Adversarial] Testing Single-Threaded Invariant (Threads: 1)...")
-    if not INIT_BIN.exists():
-        print(f"[FAIL] Missing {INIT_BIN}")
-        return False
+    assert INIT_BIN.exists(), f"Missing built binary: {INIT_BIN} (run cargo build --release first)"
 
     with tempfile.TemporaryDirectory() as tmpdir:
         proxy_sock = os.path.join(tmpdir, "proxy.sock")

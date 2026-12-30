@@ -37,11 +37,11 @@ for sc in "${BANNED_SYSCALLS[@]}"; do
     EXIT_CODE=$?
     set -e
 
-    # Exit code 159 = 128 + 31 (SIGSYS)
-    if [[ ${EXIT_CODE} -eq 159 || ${EXIT_CODE} -eq 139 || ${EXIT_CODE} -eq 134 ]]; then
+    # Exit code 159 = 128 + 31 (SIGSYS). Do NOT accept SIGSEGV (139) or SIGABRT (134).
+    if [[ ${EXIT_CODE} -eq 159 ]]; then
         echo "  [PASS] Syscall '${sc}' instantly killed process with SIGSYS (exit code ${EXIT_CODE})."
     else
-        echo "  [FAIL] Syscall '${sc}' was NOT killed! (exit code: ${EXIT_CODE})"
+        echo "  [FAIL] Syscall '${sc}' did not terminate with SIGSYS (159)! (exit code: ${EXIT_CODE})"
         exit 1
     fi
     STAGE_IDX=$((STAGE_IDX + 1))

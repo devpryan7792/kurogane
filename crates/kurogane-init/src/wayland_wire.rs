@@ -130,14 +130,20 @@ impl<const MAX_FDS: usize> AncillaryFdBuffer<MAX_FDS> {
 
 /// Blacklisted capability interfaces that the Switchboard Proxy excises from the registry.
 pub const BLACKLISTED_INTERFACES: &[&str] = &[
+    "zwlr_screencopy_v1",
+    "zwlr_screencopy_manager_v1",
     "wlr_screencopy_v1",
     "wlr_screencopy_manager_v1",
     "zwp_virtual_keyboard_v1",
     "zwp_virtual_keyboard_manager_v1",
     "ext_data_control_v1",
     "ext_data_control_manager_v1",
+    "zwlr_export_dmabuf_unstable_v1",
+    "zwlr_export_dmabuf_manager_v1",
     "wlr_export_dmabuf_unstable_v1",
     "wlr_export_dmabuf_manager_v1",
+    "zwlr_foreign_toplevel_manager_v1",
+    "zwlr_foreign_toplevel_handle_v1",
 ];
 
 /// Checks if an advertised interface name is in the security blacklist.
@@ -163,10 +169,15 @@ pub fn parse_wayland_string(payload: &[u8], offset: usize) -> Option<(&str, usiz
         return Some(("", offset + 4));
     }
 
-    let str_start = offset + 4;
-    let str_end = str_start + len;
+    let str_start = offset.checked_add(4)?;
+    let str_end = str_start.checked_add(len)?;
 
     if payload.len() < str_end {
+        return None;
+    }
+
+    // Wayland wire spec requires a terminating NUL byte.
+    if payload[str_end - 1] != 0 {
         return None;
     }
 
@@ -175,8 +186,8 @@ pub fn parse_wayland_string(payload: &[u8], offset: usize) -> Option<(&str, usiz
     let s = std::str::from_utf8(raw_bytes).ok()?;
 
     // Align consumed length to 32-bit (4-byte) boundary
-    let padded_len = (len + 3) & !3;
-    let next_offset = str_start + padded_len;
+    let padded_len = len.checked_add(3)? & !3;
+    let next_offset = str_start.checked_add(padded_len)?;
 
     Some((s, next_offset))
 }
@@ -269,12 +280,18 @@ impl<'a> RegistryGlobal<'a> {
     }
 }
 
-/// Ring-buffer streaming reassembler to parse fragmented Wayland messages from socket streams.
+pub const MAX_LINEAR_SCRATCH: usize = 4096;
+
+/// Production-grade circular ring buffer for zero-copy streaming reassembly.
+/// Handles arbitrary TCP/Unix stream chunk fragmentation without heap allocation or O(N^2) memory copying.
 pub struct WireStreamBuffer<const CAPACITY: usize = 8192> {
     buf: [u8; CAPACITY],
-    read_pos: usize,
-    write_pos: usize,
+    read_idx: usize,
+    write_idx: usize,
+    linear_scratch: [u8; MAX_LINEAR_SCRATCH],
 }
+
+pub type CircularStreamBuffer<const CAPACITY: usize = 8192> = WireStreamBuffer<CAPACITY>;
 
 impl<const CAPACITY: usize> Default for WireStreamBuffer<CAPACITY> {
     fn default() -> Self {
@@ -286,64 +303,145 @@ impl<const CAPACITY: usize> WireStreamBuffer<CAPACITY> {
     pub fn new() -> Self {
         Self {
             buf: [0u8; CAPACITY],
-            read_pos: 0,
-            write_pos: 0,
+            read_idx: 0,
+            write_idx: 0,
+            linear_scratch: [0u8; MAX_LINEAR_SCRATCH],
         }
     }
 
     /// Amount of buffered, unconsumed bytes currently stored.
+    #[inline]
     pub fn available(&self) -> usize {
-        self.write_pos - self.read_pos
+        self.write_idx - self.read_idx
+    }
+
+    /// Available unallocated capacity in the ring buffer.
+    #[inline]
+    pub fn free_space(&self) -> usize {
+        CAPACITY.saturating_sub(self.available())
     }
 
     /// Available contiguous space in buffer to append newly received bytes from socket.
     pub fn writable_slice_mut(&mut self) -> &mut [u8] {
-        // If buffer has drained to end, compact to start
-        if self.read_pos > 0 && self.read_pos == self.write_pos {
-            self.read_pos = 0;
-            self.write_pos = 0;
-        } else if self.write_pos == CAPACITY {
-            // Shift unconsumed slice to index 0
-            self.buf.copy_within(self.read_pos..self.write_pos, 0);
-            self.write_pos -= self.read_pos;
-            self.read_pos = 0;
+        let avail = self.available();
+        if avail == 0 {
+            self.read_idx = 0;
+            self.write_idx = 0;
+            return &mut self.buf[..CAPACITY];
         }
-        &mut self.buf[self.write_pos..CAPACITY]
+        if avail >= CAPACITY {
+            return &mut [];
+        }
+
+        let w_pos = self.write_idx % CAPACITY;
+        let r_pos = self.read_idx % CAPACITY;
+
+        if w_pos >= r_pos {
+            &mut self.buf[w_pos..CAPACITY]
+        } else {
+            &mut self.buf[w_pos..r_pos]
+        }
     }
 
-    /// Advance write pointer by bytes written from socket `recv`.
+    /// Returns up to two contiguous writable slices for vectorized socket reads (e.g. readv / recvmsg).
+    pub fn writable_slices_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        let avail = self.available();
+        if avail == 0 {
+            self.read_idx = 0;
+            self.write_idx = 0;
+            return (&mut self.buf[..CAPACITY], &mut []);
+        }
+        if avail >= CAPACITY {
+            return (&mut [], &mut []);
+        }
+
+        let free = CAPACITY - avail;
+        let w_pos = self.write_idx % CAPACITY;
+        let r_pos = self.read_idx % CAPACITY;
+
+        if w_pos >= r_pos {
+            let first_len = (CAPACITY - w_pos).min(free);
+            let second_len = free - first_len;
+            let (tail, head) = self.buf.split_at_mut(w_pos);
+            let first = &mut head[..first_len];
+            let second = &mut tail[..second_len.min(r_pos)];
+            (first, second)
+        } else {
+            let len = (r_pos - w_pos).min(free);
+            (&mut self.buf[w_pos..w_pos + len], &mut [])
+        }
+    }
+
+    /// Advance write pointer by bytes written from socket `recv`, bounded by free space.
+    #[inline]
     pub fn commit_write(&mut self, bytes_written: usize) {
-        self.write_pos = std::cmp::min(self.write_pos + bytes_written, CAPACITY);
+        let clamped = bytes_written.min(self.free_space());
+        self.write_idx = self.write_idx.saturating_add(clamped);
     }
 
     /// Inspects unconsumed buffer; returns next complete message if fully received.
     pub fn next_message(&mut self) -> Option<WaylandMessage<'_>> {
-        let unconsumed = &self.buf[self.read_pos..self.write_pos];
-        let header = WaylandHeader::parse(unconsumed)?;
+        let avail = self.available();
+        if avail < WaylandHeader::SIZE {
+            return None;
+        }
+
+        let r_pos = self.read_idx % CAPACITY;
+
+        // Parse 8-byte header from ring buffer
+        let mut hdr_bytes = [0u8; 8];
+        for (i, b) in hdr_bytes.iter_mut().enumerate() {
+            *b = self.buf[(self.read_idx + i) % CAPACITY];
+        }
+        let header = WaylandHeader::parse(&hdr_bytes)?;
         let msg_size = header.size as usize;
 
-        if unconsumed.len() < msg_size {
+        if avail < msg_size {
             return None; // Message is fragmented; awaiting more bytes from socket
         }
 
-        let payload_start = self.read_pos + WaylandHeader::SIZE;
-        let payload_end = self.read_pos + msg_size;
-
-        // Advance read position past this message
-        self.read_pos += msg_size;
-
-        Some(WaylandMessage {
-            header,
-            payload: &self.buf[payload_start..payload_end],
-        })
+        if r_pos + msg_size <= CAPACITY {
+            // Contiguous fast-path: zero copies
+            self.read_idx += msg_size;
+            let payload_start = r_pos + WaylandHeader::SIZE;
+            let payload_end = r_pos + msg_size;
+            Some(WaylandMessage {
+                header,
+                payload: &self.buf[payload_start..payload_end],
+            })
+        } else {
+            // Wrapped boundary path: reject if payload exceeds scratch capacity (never silently truncate)
+            let payload_len = msg_size.saturating_sub(WaylandHeader::SIZE);
+            if payload_len > MAX_LINEAR_SCRATCH {
+                return None;
+            }
+            self.read_idx += msg_size;
+            for (i, dst) in self.linear_scratch[..payload_len].iter_mut().enumerate() {
+                *dst = self.buf[(r_pos + WaylandHeader::SIZE + i) % CAPACITY];
+            }
+            Some(WaylandMessage {
+                header,
+                payload: &self.linear_scratch[..payload_len],
+            })
+        }
     }
 
-    /// Drains all available buffered bytes as a raw slice.
+    /// Drains available buffered bytes as a contiguous raw slice.
     pub fn next_raw_slice(&mut self) -> &[u8] {
-        let start = self.read_pos;
-        let end = self.write_pos;
-        self.read_pos = self.write_pos;
-        &self.buf[start..end]
+        let avail = self.available();
+        if avail == 0 {
+            self.read_idx = 0;
+            self.write_idx = 0;
+            return &[];
+        }
+        let r_pos = self.read_idx % CAPACITY;
+        let contiguous = (CAPACITY - r_pos).min(avail);
+        self.read_idx += contiguous;
+        if self.read_idx == self.write_idx {
+            self.read_idx = 0;
+            self.write_idx = 0;
+        }
+        &self.buf[r_pos..r_pos + contiguous]
     }
 }
 
@@ -578,5 +676,76 @@ mod tests {
 
             unsafe { libc::close(fd) };
         }
+    }
+
+    #[test]
+    fn test_wire_stream_buffer_single_byte_fragmentation_loop() {
+        // Test single-byte chunk feeding through a small 64-byte circular buffer
+        let mut stream_buf = WireStreamBuffer::<64>::new();
+
+        let mut sample_msg = [0u8; 32];
+        let len = RegistryGlobal::serialize_message(3, 7, "wl_seat", 2, &mut sample_msg).unwrap();
+
+        // Feed message 50 times in 1-byte increments to force continuous circular wrap-around
+        for iter in 0..50 {
+            for b in &sample_msg[..len] {
+                let space = stream_buf.writable_slice_mut();
+                assert!(!space.is_empty(), "Circular buffer must provide free space");
+                space[0] = *b;
+                stream_buf.commit_write(1);
+
+                if stream_buf.available() < len {
+                    assert!(stream_buf.next_message().is_none());
+                }
+            }
+
+            let msg = stream_buf
+                .next_message()
+                .expect("Message must be reassembled");
+            assert_eq!(msg.header.object_id, 3);
+            assert_eq!(msg.header.size as usize, len);
+            let global = RegistryGlobal::parse(msg.payload).expect("Global parsed");
+            assert_eq!(global.interface, "wl_seat");
+            assert_eq!(global.name, 7);
+            assert_eq!(global.version, 2);
+            assert_eq!(
+                stream_buf.available(),
+                0,
+                "Buffer empty after iteration {}",
+                iter
+            );
+        }
+    }
+
+    #[test]
+    fn test_circular_stream_buffer_vectorized_writable_slices() {
+        let mut stream_buf = WireStreamBuffer::<64>::new();
+        let (s1, s2) = stream_buf.writable_slices_mut();
+        assert_eq!(s1.len(), 64);
+        assert_eq!(s2.len(), 0);
+
+        // Write 40 bytes
+        stream_buf.commit_write(40);
+        assert_eq!(stream_buf.available(), 40);
+
+        // Read 40 bytes via next_raw_slice
+        let drained = stream_buf.next_raw_slice();
+        assert_eq!(drained.len(), 40);
+        assert_eq!(stream_buf.available(), 0);
+
+        // Write 50 bytes into the empty buffer (fits entirely since buffer was reset)
+        stream_buf.commit_write(50);
+        assert_eq!(stream_buf.available(), 50);
+        let raw = stream_buf.next_raw_slice();
+        assert_eq!(raw.len(), 50);
+        assert_eq!(stream_buf.available(), 0);
+
+        // Now write 40 bytes without reading, then check writable_slices_mut
+        stream_buf.commit_write(40);
+        assert_eq!(stream_buf.available(), 40);
+        assert_eq!(stream_buf.free_space(), 24);
+        let (s1, s2) = stream_buf.writable_slices_mut();
+        assert_eq!(s1.len(), 24);
+        assert_eq!(s2.len(), 0);
     }
 }

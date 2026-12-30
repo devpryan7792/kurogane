@@ -109,3 +109,30 @@ jobs:
           chmod +x tests/verification/test_seccomp_confinement.sh
           ./tests/verification/test_landlock_sandbox.sh
           ./tests/verification/test_seccomp_confinement.sh
+
+  mutation-and-dst-gate:
+    name: Deterministic Simulation & Mutation Testing Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@cargo-mutants
+
+      - name: Run Deterministic Simulation Tests (DST)
+        run: cargo test --manifest-path crates/kurogane-init/Cargo.toml --test dst_simulation -- --nocapture
+
+      - name: Run Full Fault Injection & Power-Loss Test Harness
+        run: |
+          pip install pytest
+          cargo build --release --manifest-path crates/kurogane-init/Cargo.toml
+          pytest tests/verification/test_power_loss_log_writes.py tests/verification/test_supervisor_fault_injection.py tests/verification/test_hardware_evdev_matrix.py -v
+
+      - name: Run Mutation Testing Gate
+        run: |
+          chmod +x scripts/run_mutants.sh
+          ./scripts/run_mutants.sh

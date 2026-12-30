@@ -13,7 +13,53 @@ from typing import List, Tuple
 from . import schema, yaml
 
 
-def compose_disk(output_img: str, targets: List[str]) -> str:
+def compute_partition_layout(
+    esp_size: int,
+    data_size: int,
+    cartridge_sizes: List[Tuple[str, int]],
+    ab_slots: bool = False,
+    sector_size: int = 512,
+    sectors_per_mib: int = 2048,
+) -> Dict[str, Any]:
+    """
+    Computes aligned GPT sector offsets for ESP, data, and cartridge slots (with optional dual A/B slots).
+    """
+    current_sector = sectors_per_mib  # 1 MiB alignment
+
+    # ESP
+    esp_sectors = ((esp_size // sector_size + sectors_per_mib - 1) // sectors_per_mib) * sectors_per_mib
+    esp_start = current_sector
+    current_sector += esp_sectors
+
+    partitions = []
+    for idx, (name, size) in enumerate(cartridge_sizes, 1):
+        cart_sectors = ((size // sector_size + sectors_per_mib - 1) // sectors_per_mib) * sectors_per_mib
+        if ab_slots:
+            partitions.append({"label": f"CART{idx}_A", "start": current_sector, "size": cart_sectors, "slot": "A", "name": name, "idx": idx})
+            current_sector += cart_sectors
+            partitions.append({"label": f"CART{idx}_B", "start": current_sector, "size": cart_sectors, "slot": "B", "name": name, "idx": idx})
+            current_sector += cart_sectors
+        else:
+            partitions.append({"label": f"CART{idx}", "start": current_sector, "size": cart_sectors, "slot": None, "name": name, "idx": idx})
+            current_sector += cart_sectors
+
+    data_sectors = ((data_size // sector_size + sectors_per_mib - 1) // sectors_per_mib) * sectors_per_mib
+    data_start = current_sector
+    current_sector += data_sectors
+
+    total_sectors = current_sector + sectors_per_mib
+    total_size_bytes = total_sectors * sector_size
+
+    return {
+        "esp": {"start": esp_start, "size": esp_sectors},
+        "data": {"start": data_start, "size": data_sectors},
+        "cartridges": partitions,
+        "total_sectors": total_sectors,
+        "total_size_bytes": total_size_bytes,
+    }
+
+
+def compose_disk(output_img: str, targets: List[str], ab_slots: bool = False) -> str:
     """Compose a multi-boot UEFI disk image containing the specified cartridges."""
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     build_dir = os.path.join(repo_root, "build")
@@ -82,10 +128,11 @@ def compose_disk(output_img: str, targets: List[str]) -> str:
         raise FileNotFoundError("systemd-bootx64.efi not found")
 
     print("=" * 60)
-    print(f"[kurogane] Composing Multi-Boot UEFI Disk: {output_img}")
+    print(f"[kurogane] Composing Multi-Boot UEFI Disk: {output_img} (A/B slots: {ab_slots})")
     print(f"[kurogane] Kernel: {kernel} | Initrd: {initrd}")
     for idx, (name, title, path) in enumerate(cartridge_entries, 1):
-        print(f"[kurogane] Cartridge {idx} (PARTLABEL=CART{idx}): {title} -> {os.path.basename(path)}")
+        slot_desc = f"CART{idx}_A / CART{idx}_B" if ab_slots else f"CART{idx}"
+        print(f"[kurogane] Cartridge {idx} (PARTLABEL={slot_desc}): {title} -> {os.path.basename(path)}")
     print("=" * 60)
 
     # Temporary directory for intermediate files on the repository build filesystem
@@ -109,74 +156,85 @@ def compose_disk(output_img: str, targets: List[str]) -> str:
         subprocess.run(["mcopy", "-i", esp_img, startup_nsh, "::startup.nsh"], check=True)
 
         loader_conf = os.path.join(temp_dir, "loader.conf")
-        default_entry = f"{cartridge_entries[0][0]}.conf"
+        default_entry = f"{cartridge_entries[0][0]}_a.conf" if ab_slots else f"{cartridge_entries[0][0]}.conf"
         with open(loader_conf, "w") as f:
             f.write(f"default {default_entry}\ntimeout 5\nconsole-mode max\n")
         subprocess.run(["mcopy", "-i", esp_img, loader_conf, "::loader/loader.conf"], check=True)
 
         for idx, (name, title, _) in enumerate(cartridge_entries, 1):
-            entry_file = os.path.join(temp_dir, f"{name}.conf")
-            with open(entry_file, "w") as f:
-                f.write(
-                    f"title {title}\n"
-                    f"linux /vmlinuz-linux\n"
-                    f"initrd /initramfs-linux.img\n"
-                    f"options root=PARTLABEL=CART{idx} rootfstype=erofs init=/init ro quiet loglevel=3 console=tty1 console=ttyS0\n"
-                )
-            subprocess.run(["mcopy", "-i", esp_img, entry_file, f"::loader/entries/{name}.conf"], check=True)
+            if ab_slots:
+                # Slot A (Active)
+                entry_a = os.path.join(temp_dir, f"{name}_a.conf")
+                with open(entry_a, "w") as f:
+                    f.write(
+                        f"title {title} (Slot A - Active)\n"
+                        f"linux /vmlinuz-linux\n"
+                        f"initrd /initramfs-linux.img\n"
+                        f"options root=PARTLABEL=CART{idx}_A rootfstype=erofs init=/init ro quiet loglevel=3 console=tty1 console=ttyS0 kurogane.slot=A kurogane.tries=3\n"
+                    )
+                subprocess.run(["mcopy", "-i", esp_img, entry_a, f"::loader/entries/{name}_a.conf"], check=True)
+
+                # Slot B (Fallback)
+                entry_b = os.path.join(temp_dir, f"{name}_b.conf")
+                with open(entry_b, "w") as f:
+                    f.write(
+                        f"title {title} (Slot B - Fallback)\n"
+                        f"linux /vmlinuz-linux\n"
+                        f"initrd /initramfs-linux.img\n"
+                        f"options root=PARTLABEL=CART{idx}_B rootfstype=erofs init=/init ro quiet loglevel=3 console=tty1 console=ttyS0 kurogane.slot=B kurogane.tries=3\n"
+                    )
+                subprocess.run(["mcopy", "-i", esp_img, entry_b, f"::loader/entries/{name}_b.conf"], check=True)
+            else:
+                entry_file = os.path.join(temp_dir, f"{name}.conf")
+                with open(entry_file, "w") as f:
+                    f.write(
+                        f"title {title}\n"
+                        f"linux /vmlinuz-linux\n"
+                        f"initrd /initramfs-linux.img\n"
+                        f"options root=PARTLABEL=CART{idx} rootfstype=erofs init=/init ro quiet loglevel=3 console=tty1 console=ttyS0\n"
+                    )
+                subprocess.run(["mcopy", "-i", esp_img, entry_file, f"::loader/entries/{name}.conf"], check=True)
 
         # Step 2: Create CARTDATA (256MB ext4)
         print("[kurogane] -> Formatting CARTDATA partition (256MB ext4)...")
         subprocess.run(["truncate", "-s", "256M", data_img], check=True)
         subprocess.run(["mkfs.ext4", "-F", "-L", "CARTDATA", data_img], check=True, stdout=subprocess.DEVNULL)
 
-        # Step 3: Compute sectors and partitions
-        SECTOR_SIZE = 512
-        SECTORS_PER_MIB = 2048
-        current_sector = 2048  # 1 MiB alignment
+        # Step 3: Compute sectors and partitions via compute_partition_layout
+        cart_sizes = [(name, os.path.getsize(path)) for name, _, path in cartridge_entries]
+        layout = compute_partition_layout(
+            esp_size=os.path.getsize(esp_img),
+            data_size=os.path.getsize(data_img),
+            cartridge_sizes=cart_sizes,
+            ab_slots=ab_slots,
+        )
 
-        esp_sectors = os.path.getsize(esp_img) // SECTOR_SIZE
-        # Round up to 1 MiB boundary
-        esp_sectors = ((esp_sectors + SECTORS_PER_MIB - 1) // SECTORS_PER_MIB) * SECTORS_PER_MIB
-        esp_start = current_sector
-        current_sector += esp_sectors
-
-        cart_partitions = []
-        for idx, (_, _, path) in enumerate(cartridge_entries, 1):
-            cart_sectors = os.path.getsize(path) // SECTOR_SIZE
-            cart_sectors = ((cart_sectors + SECTORS_PER_MIB - 1) // SECTORS_PER_MIB) * SECTORS_PER_MIB
-            cart_partitions.append((f"CART{idx}", current_sector, cart_sectors, path))
-            current_sector += cart_sectors
-
-        data_sectors = os.path.getsize(data_img) // SECTOR_SIZE
-        data_sectors = ((data_sectors + SECTORS_PER_MIB - 1) // SECTORS_PER_MIB) * SECTORS_PER_MIB
-        data_start = current_sector
-        current_sector += data_sectors
-
-        total_sectors = current_sector + 2048
-        total_size_bytes = total_sectors * SECTOR_SIZE
-
+        total_size_bytes = layout["total_size_bytes"]
         print(f"[kurogane] -> Creating raw disk image ({total_size_bytes // (1024*1024)} MiB)...")
         subprocess.run(["truncate", "-s", str(total_size_bytes), raw_disk], check=True)
 
         # Write GPT partition table using sfdisk
+        esp_part = layout["esp"]
+        data_part = layout["data"]
         sfdisk_script = (
             "label: gpt\n"
             f"label-id: {os.urandom(16).hex().upper()[:8]}-0000-4000-8000-000000000001\n\n"
-            f"start={esp_start}, size={esp_sectors}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"CARTBOOT\"\n"
+            f"start={esp_part['start']}, size={esp_part['size']}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"CARTBOOT\"\n"
         )
-        for label, start, size, _ in cart_partitions:
-            sfdisk_script += f"start={start}, size={size}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"{label}\"\n"
-        sfdisk_script += f"start={data_start}, size={data_sectors}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"CARTDATA\"\n"
+        for part in layout["cartridges"]:
+            sfdisk_script += f"start={part['start']}, size={part['size']}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"{part['label']}\"\n"
+        sfdisk_script += f"start={data_part['start']}, size={data_part['size']}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"CARTDATA\"\n"
 
         subprocess.run(["sfdisk", "--no-reread", raw_disk], input=sfdisk_script.encode(), check=True, stdout=subprocess.DEVNULL)
 
         # Copy data blocks into raw disk
         print("[kurogane] -> Writing partition blocks into disk...")
-        subprocess.run(["dd", f"if={esp_img}", f"of={raw_disk}", f"seek={esp_start}", "bs=512", "conv=notrunc", "status=none"], check=True)
-        for _, start, _, path in cart_partitions:
-            subprocess.run(["dd", f"if={path}", f"of={raw_disk}", f"seek={start}", "bs=512", "conv=notrunc", "status=none"], check=True)
-        subprocess.run(["dd", f"if={data_img}", f"of={raw_disk}", f"seek={data_start}", "bs=512", "conv=notrunc", "status=none"], check=True)
+        subprocess.run(["dd", f"if={esp_img}", f"of={raw_disk}", f"seek={esp_part['start']}", "bs=512", "conv=notrunc", "status=none"], check=True)
+        for part in layout["cartridges"]:
+            cart_idx = part["idx"] - 1
+            src_path = cartridge_entries[cart_idx][2]
+            subprocess.run(["dd", f"if={src_path}", f"of={raw_disk}", f"seek={part['start']}", "bs=512", "conv=notrunc", "status=none"], check=True)
+        subprocess.run(["dd", f"if={data_img}", f"of={raw_disk}", f"seek={data_part['start']}", "bs=512", "conv=notrunc", "status=none"], check=True)
 
         # Move to output path
         os.makedirs(os.path.dirname(os.path.abspath(output_img)), exist_ok=True)

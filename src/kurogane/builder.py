@@ -122,6 +122,14 @@ def build_appliance(
 
             target_pkgs: List[str] = []
             if os.path.isfile(pacman_conf) and shutil.which("pacman"):
+                sync_db_dir = os.path.join(db_dir, "sync")
+                if not os.path.isdir(sync_db_dir) or not os.listdir(sync_db_dir):
+                    print("[kurogane build] Synchronizing pacman repository databases...")
+                    os.makedirs(db_dir, exist_ok=True)
+                    subprocess.run(
+                        ["fakeroot", "pacman", "--config", pacman_conf, "--dbpath", db_dir, "-Sy"],
+                        check=True,
+                    )
                 for p in packages:
                     res = subprocess.run(
                         ["pacman", "--config", pacman_conf, "--dbpath", db_dir, "-Sp", "--print-format", "%f", p],
@@ -280,6 +288,10 @@ def build_appliance(
 
         # Note: We skip copying *.sh stages since we're using the monolithic Rust Micro-Supervisor
 
+        # Ensure critical system mountpoints exist in the immutable rootfs
+        for mountpoint in ["data", "run", "tmp", "dev", "proc", "sys", "mnt"]:
+            os.makedirs(os.path.join(staging_dir, mountpoint), exist_ok=True)
+
         # Step 4: Configure appliance entrypoint and system symlinks
         print("[4/5] Baking configuration & system symlinks...")
         cfg_dir = os.path.join(staging_dir, "etc", "cartilage")
@@ -333,7 +345,7 @@ def build_appliance(
         user_shell = "/bin/bash"
         if not os.path.exists(os.path.join(staging_dir, "bin", "bash")) and not os.path.exists(os.path.join(staging_dir, "usr", "bin", "bash")):
             user_shell = "/bin/sh"
-        cartilage_entry = f"cartilage:x:1000:1000:Kurogane User:/home/cartilage:{user_shell}\n"
+        cartilage_entry = f"cartilage:x:1000:1000:Kurogane User:/data:{user_shell}\n"
         if os.path.isfile(passwd_file):
             with open(passwd_file, "r+", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
@@ -344,6 +356,7 @@ def build_appliance(
                     if line.startswith("cartilage:"):
                         parts = line.split(":")
                         if len(parts) >= 7:
+                            parts[5] = "/data"
                             parts[6] = user_shell
                             line = ":".join(parts)
                         found = True
@@ -356,6 +369,30 @@ def build_appliance(
         else:
             with open(passwd_file, "w", encoding="utf-8") as f:
                 f.write(f"root:x:0:0::/root:{user_shell}\n" + cartilage_entry)
+
+        # Ensure group file exists and contains cartilage
+        cartilage_group = "cartilage:x:1000:cartilage\n"
+        if os.path.isfile(group_file):
+            with open(group_file, "r+", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+                lines = content.splitlines()
+                found = False
+                new_lines = []
+                for line in lines:
+                    if line.startswith("cartilage:"):
+                        found = True
+                    elif any(line.startswith(f"{g}:") for g in ["wheel", "video", "audio", "seat", "input"]):
+                        if "cartilage" not in line:
+                            line = line.rstrip(",") + ("," if not line.endswith(":") else "") + "cartilage"
+                    new_lines.append(line)
+                if not found:
+                    new_lines.append(cartilage_group.strip())
+                f.seek(0)
+                f.truncate()
+                f.write("\n".join(new_lines) + "\n")
+        else:
+            with open(group_file, "w", encoding="utf-8") as f:
+                f.write("root:x:0:\nwheel:x:998:cartilage\nvideo:x:985:cartilage\naudio:x:984:cartilage\ninput:x:983:cartilage\nseat:x:982:cartilage\ncartilage:x:1000:cartilage\n")
 
         # Inject zero-dependency Kurogane fastfetch banner
         usr_bin = os.path.join(staging_dir, "usr", "bin")
@@ -697,6 +734,12 @@ fi
 """
         with open(bashrc_path, "w", encoding="utf-8") as f:
             f.write(bashrc_content)
+        skel_dir = os.path.join(staging_dir, "etc", "skel")
+        os.makedirs(skel_dir, exist_ok=True)
+        try:
+            shutil.copy2(bashrc_path, os.path.join(skel_dir, ".bashrc"))
+        except Exception:
+            pass
 
         req_groups = {
             "cartilage": "1000",
@@ -739,6 +782,13 @@ fi
         # Sanitization pass: remove manuals and documentation
         for doc_dir in [os.path.join(staging_dir, "usr", "share", "doc"), os.path.join(staging_dir, "usr", "share", "man")]:
             shutil.rmtree(doc_dir, ignore_errors=True)
+
+        # Ensure sample test video exists in rootfs if available
+        sample_src = "/tmp/test_video.mp4"
+        if os.path.exists(sample_src):
+            vlc_share = os.path.join(staging_dir, "usr", "share", "vlc")
+            os.makedirs(vlc_share, exist_ok=True)
+            shutil.copy2(sample_src, os.path.join(vlc_share, "test_video.mp4"))
 
         # Ensure user has full read/write/traverse access across all unpacked tree
         subprocess.run(["chmod", "-R", "u+rwX", staging_dir], check=True)

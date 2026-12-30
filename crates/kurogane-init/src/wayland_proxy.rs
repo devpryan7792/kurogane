@@ -94,7 +94,7 @@ pub fn relay_packet_with_policy(
 pub fn run_standalone_reactor(
     proxy_socket: &str,
     compositor_socket: &str,
-    _seal_policy: BufferSealPolicy,
+    seal_policy: BufferSealPolicy,
 ) -> Result<(), KuroganeError> {
     let proxy_path = Path::new(proxy_socket);
 
@@ -131,6 +131,20 @@ pub fn run_standalone_reactor(
     const FLAG_CLIENT: u64 = 1 << 32;
     const FLAG_SERVER: u64 = 2 << 32;
 
+    let base_flags =
+        EpollFlags::EPOLLIN | EpollFlags::EPOLLRDHUP | EpollFlags::EPOLLHUP | EpollFlags::EPOLLERR;
+
+    let update_interest = |epoll: &Epoll, fd: RawFd, token: u64, want_write: bool| {
+        let flags = if want_write {
+            base_flags | EpollFlags::EPOLLOUT
+        } else {
+            base_flags
+        };
+        let b_fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let mut ev = EpollEvent::new(flags, token);
+        let _ = epoll.modify(b_fd, &mut ev);
+    };
+
     while let Ok(n) = epoll.wait(&mut events, EpollTimeout::from(100u16)) {
         let mut dead_sessions = Vec::new();
 
@@ -144,37 +158,42 @@ pub fn run_standalone_reactor(
                         Err(_) => continue,
                     };
 
-                    let session_id = next_session_id;
-                    next_session_id = next_session_id.wrapping_add(1);
+                    let mut sess = match crate::wayland_engine::ClientSession::new_with_seal_policy(
+                        client_stream,
+                        server_stream,
+                        seal_policy,
+                    ) {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
 
-                    let b_client = unsafe { BorrowedFd::borrow_raw(client_stream.as_raw_fd()) };
-                    let b_server = unsafe { BorrowedFd::borrow_raw(server_stream.as_raw_fd()) };
-
-                    let c_ev = EpollEvent::new(
-                        EpollFlags::EPOLLIN
-                            | EpollFlags::EPOLLOUT
-                            | EpollFlags::EPOLLRDHUP
-                            | EpollFlags::EPOLLHUP
-                            | EpollFlags::EPOLLERR,
-                        FLAG_CLIENT | (session_id as u64),
-                    );
-                    let s_ev = EpollEvent::new(
-                        EpollFlags::EPOLLIN
-                            | EpollFlags::EPOLLOUT
-                            | EpollFlags::EPOLLRDHUP
-                            | EpollFlags::EPOLLHUP
-                            | EpollFlags::EPOLLERR,
-                        FLAG_SERVER | (session_id as u64),
-                    );
-
-                    let _ = epoll.add(b_client, c_ev);
-                    let _ = epoll.add(b_server, s_ev);
-
-                    if let Ok(sess) =
-                        crate::wayland_engine::ClientSession::new(client_stream, server_stream)
-                    {
-                        sessions.insert(session_id, sess);
+                    let mut session_id = next_session_id;
+                    while session_id == 0 || sessions.contains_key(&session_id) {
+                        session_id = session_id.wrapping_add(1);
                     }
+                    next_session_id = session_id.wrapping_add(1);
+
+                    let c_fd = sess.client.as_raw_fd();
+                    let s_fd = sess.server.as_raw_fd();
+                    let b_client = unsafe { BorrowedFd::borrow_raw(c_fd) };
+                    let b_server = unsafe { BorrowedFd::borrow_raw(s_fd) };
+
+                    let c_ev = EpollEvent::new(base_flags, FLAG_CLIENT | (session_id as u64));
+                    let s_ev = EpollEvent::new(base_flags, FLAG_SERVER | (session_id as u64));
+
+                    // Register in epoll only AFTER ClientSession::new succeeds.
+                    if epoll.add(b_client, c_ev).is_err() {
+                        continue;
+                    }
+                    if epoll.add(b_server, s_ev).is_err() {
+                        let _ = epoll.delete(b_client);
+                        continue;
+                    }
+
+                    // Apply any initial queued interest (starts empty).
+                    let _ = sess.step_client_out();
+                    let _ = sess.step_server_out();
+                    sessions.insert(session_id, sess);
                 }
             } else if (token & FLAG_CLIENT) != 0 {
                 let session_id = (token & 0xffff_ffff) as u32;
@@ -187,14 +206,23 @@ pub fn run_standalone_reactor(
                             Ok(true) => {
                                 let _ = session.step_server_out();
                             }
-                            Ok(false) => {
-                                dead_sessions.push(session_id);
-                            }
-                            Err(_) => {
+                            Ok(false) | Err(_) => {
                                 dead_sessions.push(session_id);
                             }
                         }
                     }
+                    update_interest(
+                        &epoll,
+                        session.client.as_raw_fd(),
+                        FLAG_CLIENT | (session_id as u64),
+                        !session.client_out_queue.is_empty(),
+                    );
+                    update_interest(
+                        &epoll,
+                        session.server.as_raw_fd(),
+                        FLAG_SERVER | (session_id as u64),
+                        !session.server_out_queue.is_empty(),
+                    );
                     if (ev.events().contains(EpollFlags::EPOLLRDHUP)
                         || ev.events().contains(EpollFlags::EPOLLHUP)
                         || ev.events().contains(EpollFlags::EPOLLERR))
@@ -215,14 +243,23 @@ pub fn run_standalone_reactor(
                             Ok(true) => {
                                 let _ = session.step_client_out();
                             }
-                            Ok(false) => {
-                                dead_sessions.push(session_id);
-                            }
-                            Err(_) => {
+                            Ok(false) | Err(_) => {
                                 dead_sessions.push(session_id);
                             }
                         }
                     }
+                    update_interest(
+                        &epoll,
+                        session.client.as_raw_fd(),
+                        FLAG_CLIENT | (session_id as u64),
+                        !session.client_out_queue.is_empty(),
+                    );
+                    update_interest(
+                        &epoll,
+                        session.server.as_raw_fd(),
+                        FLAG_SERVER | (session_id as u64),
+                        !session.server_out_queue.is_empty(),
+                    );
                     if (ev.events().contains(EpollFlags::EPOLLRDHUP)
                         || ev.events().contains(EpollFlags::EPOLLHUP)
                         || ev.events().contains(EpollFlags::EPOLLERR))
@@ -312,8 +349,6 @@ pub fn handle_client_epoll_with_policy(
     let mut stream_buf = WireStreamBuffer::<8192>::new();
     let mut raw_buf = [0u8; 4096];
     let mut ancillary = AncillaryFdBuffer::<32>::new();
-    let mut sealed = false;
-    let mut processed_globals = 0;
 
     let mut events = [EpollEvent::empty(); 8];
 
@@ -347,55 +382,61 @@ pub fn handle_client_epoll_with_policy(
                 }
             }
 
-            // Server -> Client relay with registry filtering
+            // Server -> Client relay with continuous registry filtering
             if token == 2 {
-                if !sealed {
-                    // Handshake phase: inspect wl_registry globals
-                    let dest = stream_buf.writable_slice_mut();
-                    let bytes = {
-                        let mut iov = [IoSliceMut::new(dest)];
-                        let mut cmsg_space = nix::cmsg_space!([RawFd; 8]);
-                        match recvmsg::<()>(
-                            server_fd,
-                            &mut iov,
-                            Some(&mut cmsg_space),
-                            MsgFlags::empty(),
-                        ) {
-                            Ok(m) if m.bytes == 0 => return,
-                            Ok(m) => {
-                                if let Ok(cmsgs) = m.cmsgs() {
-                                    for cmsg in cmsgs {
-                                        if let ControlMessageOwned::ScmRights(fds) = cmsg {
-                                            for fd in fds {
-                                                let _ = crate::wayland_wire::inspect_and_enforce_fd(
-                                                    fd,
-                                                    seal_policy,
-                                                );
-                                                let _ = ancillary.push(fd);
+                let dest = stream_buf.writable_slice_mut();
+                let bytes = {
+                    let mut iov = [IoSliceMut::new(dest)];
+                    let mut cmsg_space = nix::cmsg_space!([RawFd; 8]);
+                    match recvmsg::<()>(
+                        server_fd,
+                        &mut iov,
+                        Some(&mut cmsg_space),
+                        MsgFlags::empty(),
+                    ) {
+                        Ok(m) if m.bytes == 0 => return,
+                        Ok(m) => {
+                            if let Ok(cmsgs) = m.cmsgs() {
+                                for cmsg in cmsgs {
+                                    if let ControlMessageOwned::ScmRights(fds) = cmsg {
+                                        for fd in fds {
+                                            if crate::wayland_wire::inspect_and_enforce_fd(
+                                                fd,
+                                                seal_policy,
+                                            )
+                                            .is_err()
+                                            {
+                                                unsafe { libc::close(fd) };
+                                                return;
+                                            }
+                                            if ancillary.push(fd).is_err() {
+                                                unsafe { libc::close(fd) };
+                                                return;
                                             }
                                         }
                                     }
                                 }
-                                m.bytes
                             }
-                            Err(e)
-                                if e == nix::errno::Errno::EAGAIN
-                                    || e == nix::errno::Errno::EWOULDBLOCK =>
-                            {
-                                0
-                            }
-                            Err(_) => return,
+                            m.bytes
                         }
-                    };
+                        Err(e)
+                            if e == nix::errno::Errno::EAGAIN
+                                || e == nix::errno::Errno::EWOULDBLOCK =>
+                        {
+                            0
+                        }
+                        Err(_) => return,
+                    }
+                };
 
-                    if bytes > 0 {
-                        stream_buf.commit_write(bytes);
+                if bytes > 0 {
+                    stream_buf.commit_write(bytes);
 
-                        let mut forwarded_any = false;
-                        while let Some(msg) = stream_buf.next_message() {
-                            forwarded_any = true;
-                            let mut forward_msg = true;
+                    while let Some(msg) = stream_buf.next_message() {
+                        let mut forward_msg = true;
 
+                        // Only inspect wl_registry.global (opcode 0 on object 2 in legacy helper).
+                        if msg.header.object_id == 2 && msg.header.opcode == 0 {
                             if let Some(global) = RegistryGlobal::parse(msg.payload) {
                                 if is_blacklisted_interface(global.interface) {
                                     println!(
@@ -404,65 +445,39 @@ pub fn handle_client_epoll_with_policy(
                                     );
                                     forward_msg = false;
                                 }
-                                processed_globals += 1;
                             }
+                        }
 
-                            if forward_msg {
-                                let mut hdr_bytes = [0u8; 8];
-                                msg.header.serialize(&mut hdr_bytes);
-                                let out_iov = [IoSlice::new(&hdr_bytes), IoSlice::new(msg.payload)];
-                                if !ancillary.is_empty() {
-                                    let cmsg = [ControlMessage::ScmRights(ancillary.as_slice())];
-                                    if let Err(e) = sendmsg::<()>(
-                                        client_fd,
-                                        &out_iov,
-                                        &cmsg,
-                                        MsgFlags::empty(),
-                                        None,
-                                    ) {
-                                        eprintln!("[proxy] sendmsg error with FDs: {:?}", e);
-                                    }
-                                    ancillary.clear();
-                                } else {
-                                    if let Err(e) = sendmsg::<()>(
-                                        client_fd,
-                                        &out_iov,
-                                        &[],
-                                        MsgFlags::empty(),
-                                        None,
-                                    ) {
-                                        eprintln!("[proxy] sendmsg error: {:?}", e);
-                                    }
+                        if forward_msg {
+                            let mut hdr_bytes = [0u8; 8];
+                            msg.header.serialize(&mut hdr_bytes);
+                            let out_iov = [IoSlice::new(&hdr_bytes), IoSlice::new(msg.payload)];
+                            if !ancillary.is_empty() {
+                                let cmsg = [ControlMessage::ScmRights(ancillary.as_slice())];
+                                if let Err(e) = sendmsg::<()>(
+                                    client_fd,
+                                    &out_iov,
+                                    &cmsg,
+                                    MsgFlags::empty(),
+                                    None,
+                                ) {
+                                    eprintln!("[proxy] sendmsg error with FDs: {:?}", e);
+                                }
+                                ancillary.clear();
+                            } else if let Err(e) =
+                                sendmsg::<()>(client_fd, &out_iov, &[], MsgFlags::empty(), None)
+                            {
+                                eprintln!("[proxy] sendmsg error: {:?}", e);
+                            }
+                        } else {
+                            // Close any ancillary FDs attached to a censored message.
+                            for &fd in ancillary.as_slice() {
+                                if fd >= 0 {
+                                    unsafe { libc::close(fd) };
                                 }
                             }
-
-                            if processed_globals >= 1 && stream_buf.available() == 0 {
-                                sealed = true;
-                                break;
-                            }
+                            ancillary.clear();
                         }
-
-                        if !forwarded_any && stream_buf.available() > 0 {
-                            let unconsumed = stream_buf.next_raw_slice();
-                            let out_iov = [IoSlice::new(unconsumed)];
-                            let _ =
-                                sendmsg::<()>(client_fd, &out_iov, &[], MsgFlags::empty(), None);
-                            sealed = true;
-                        }
-                    }
-                } else {
-                    // Fast path after handshake sealed: forward packets & ancillary fds
-                    match relay_packet_with_policy(
-                        server_fd,
-                        client_fd,
-                        &mut raw_buf,
-                        &mut ancillary,
-                        seal_policy,
-                    ) {
-                        Ok(RelayStatus::Eof) => return,
-                        Ok(RelayStatus::WouldBlock) => {}
-                        Ok(RelayStatus::Forwarded(_)) => {}
-                        Err(_) => return,
                     }
                 }
             }
@@ -549,9 +564,12 @@ mod tests {
         start_proxy(proxy_sock.to_str().unwrap(), comp_sock.to_str().unwrap())
             .expect("start filter proxy");
 
-        // Compositor thread: emits 2 globals: wl_compositor (allowed) and wlr_screencopy_v1 (blacklisted)
+        // Compositor thread: wait for client's get_registry, then emit 2 globals:
+        // wl_compositor (allowed) and wlr_screencopy_v1 (blacklisted)
         let comp_handle = thread::spawn(move || {
             let (mut stream, _) = comp_listener.accept().expect("comp accept");
+            let mut req = [0u8; 12];
+            stream.read_exact(&mut req).expect("read get_registry");
 
             // 1. Emit allowed: wl_compositor
             let mut msg1 = [0u8; 48];
@@ -569,6 +587,14 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
 
         let mut client = UnixStream::connect(&proxy_sock).expect("client connect to filter proxy");
+        // Real Wayland clients request wl_display.get_registry (object 1, opcode 1, new_id = 2) first.
+        let mut get_reg = [0u8; 12];
+        get_reg[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        get_reg[4..6].copy_from_slice(&1u16.to_ne_bytes());
+        get_reg[6..8].copy_from_slice(&12u16.to_ne_bytes());
+        get_reg[8..12].copy_from_slice(&2u32.to_ne_bytes());
+        client.write_all(&get_reg).expect("send get_registry");
+        thread::sleep(Duration::from_millis(20));
         let mut received = [0u8; 128];
         let bytes_read = client
             .read(&mut received)

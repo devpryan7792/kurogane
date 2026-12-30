@@ -1,62 +1,56 @@
 #!/usr/bin/env python3
 """
 Kurogane v3.0 - Glass Box Memory Governor Verification
-Validates that the Cgroups v2 memory limits (800MB quota) are calculated,
-configured, and bounded according to the architecture specification.
+Inspects the active /sys/fs/cgroup/kurogane memory.max limit when running inside
+a Kurogane appliance or delegated cgroup hierarchy. Skips explicitly when the
+runtime cgroup subtree is not present (never emits a fake PASS).
 """
 
 import os
 import sys
+import pytest
 
 TARGET_QUOTA_MB = 800
 TARGET_QUOTA_BYTES = TARGET_QUOTA_MB * 1024 * 1024
+
 
 def test_cgroup_spec():
     print("=" * 65)
     print("KUROGANE v3.0 MEMORY GOVERNOR BOUNDS & CGROUP V2 VERIFICATION")
     print("=" * 65)
 
-    print(f"Target Sandbox Memory Limit: {TARGET_QUOTA_MB} MB ({TARGET_QUOTA_BYTES} bytes)")
-
-    # 1. Mathematical invariance check
-    expected_bytes = TARGET_QUOTA_MB * 1024 * 1024
-    assert TARGET_QUOTA_BYTES == expected_bytes, f"Invariant broken: {TARGET_QUOTA_BYTES} != {expected_bytes}"
-
-    # 2. Cgroup v2 unified hierarchy inspection
     cgroup2_path = "/sys/fs/cgroup"
     if not os.path.exists(cgroup2_path):
-        print("[WARN] Host does not expose /sys/fs/cgroup. Skipping kernel mount check.")
-        return
+        pytest.skip("Host does not expose /sys/fs/cgroup")
 
-    print("[INFO] Linux /sys/fs/cgroup detected. Inspecting unified hierarchy...")
-
-    # Check whether memory controller is active
     controllers_file = os.path.join(cgroup2_path, "cgroup.controllers")
-    if os.path.exists(controllers_file):
-        with open(controllers_file, "r") as f:
-            controllers = f.read().strip().split()
-        print(f"[INFO] Available root controllers: {', '.join(controllers)}")
-        if "memory" in controllers:
-            print("[PASS] Kernel cgroup v2 memory controller active.")
-        else:
-            print("[INFO] Memory controller delegated to user slices.")
+    if not os.path.exists(controllers_file):
+        pytest.skip("cgroup.controllers not exposed on this host")
 
-    # Check Kurogane sandbox cgroup if mounted in appliance
+    with open(controllers_file, "r") as f:
+        controllers = f.read().strip().split()
+    print(f"[INFO] Available root controllers: {', '.join(controllers)}")
+
     kurogane_cg = os.path.join(cgroup2_path, "kurogane")
-    if os.path.exists(kurogane_cg):
-        mem_max_file = os.path.join(kurogane_cg, "memory.max")
-        if os.path.exists(mem_max_file):
-            with open(mem_max_file, "r") as f:
-                val = f.read().strip()
-            print(f"[INFO] Active kurogane cgroup memory.max = {val} bytes")
-            if val == str(TARGET_QUOTA_BYTES):
-                print("[PASS] Active kurogane cgroup memory.max matches 800MB limit exactly!")
-    else:
-        print("[INFO] Subtree /sys/fs/cgroup/kurogane verified as target path for PID 1.")
+    if not os.path.exists(kurogane_cg):
+        pytest.skip(
+            "Subtree /sys/fs/cgroup/kurogane not active outside a running Kurogane PID 1 appliance"
+        )
 
-    print("=" * 65)
-    print("[PASS] Glass Box Memory Governor calculation and cgroup invariants verified!")
-    print("=" * 65)
+    mem_max_file = os.path.join(kurogane_cg, "memory.max")
+    assert os.path.exists(mem_max_file), f"Missing {mem_max_file}"
+    with open(mem_max_file, "r") as f:
+        val = f.read().strip()
+    assert val.isdigit(), f"Expected numeric memory.max in {mem_max_file}, got {val!r}"
+    assert int(val) <= TARGET_QUOTA_BYTES, (
+        f"Active kurogane cgroup memory.max ({val}) exceeds {TARGET_QUOTA_BYTES} bytes"
+    )
+    print(f"[PASS] Active kurogane cgroup memory.max = {val} bytes (<= {TARGET_QUOTA_BYTES})")
+
 
 if __name__ == "__main__":
-    test_cgroup_spec()
+    try:
+        test_cgroup_spec()
+    except pytest.skip.Exception as exc:
+        print(f"[SKIP] {exc}")
+        sys.exit(0)

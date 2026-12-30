@@ -45,17 +45,721 @@ impl Drop for OwnedFd {
     }
 }
 
-/// A complete, fully assembled Wayland wire protocol frame.
-#[derive(Debug)]
-pub struct WaylandFrame {
-    pub object_id: u32,
-    pub opcode: u16,
-    pub data: Vec<u8>,
-    pub fds: Vec<OwnedFd>,
+pub const MAX_WAYLAND_FRAME_BYTES: usize = 32768;
+pub const MAX_FDS_PER_FRAME: usize = 8;
+pub const MAX_QUEUED_FRAMES: usize = 256;
+
+/// Strict protocol errors encountered during wire framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolError {
+    /// Frame payload exceeds maximum allowed size.
+    FrameTooLarge { size: usize, max: usize },
+    /// Frame header is malformed or smaller than 8 bytes.
+    InvalidHeader { size: usize },
+    /// Number of file descriptors exceeds maximum allowed.
+    FdOverflow { count: usize, max: usize },
 }
 
-/// Parses interface name from a wl_registry.global wire frame if valid.
-pub fn extract_registry_global_interface(data: &[u8]) -> Option<String> {
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FrameTooLarge { size, max } => {
+                write!(
+                    f,
+                    "Wayland frame size {} exceeds maximum capacity {}",
+                    size, max
+                )
+            }
+            Self::InvalidHeader { size } => {
+                write!(f, "Invalid Wayland header size: {} (minimum 8)", size)
+            }
+            Self::FdOverflow { count, max } => {
+                write!(
+                    f,
+                    "FD count {} exceeds maximum frame capacity {}",
+                    count, max
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// A file descriptor tagged with a monotonic causal sequence generation ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaggedFd {
+    pub fd: RawFd,
+    pub generation: u64,
+}
+
+/// Abstract queue interface for SCM_RIGHTS file descriptor staging.
+pub trait FdQueue {
+    fn push_fd(&mut self, fd: RawFd) -> Result<u64, ProtocolError>;
+    fn pop_fd(&mut self) -> Option<RawFd>;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn clear(&mut self);
+}
+
+impl FdQueue for VecDeque<OwnedFd> {
+    fn push_fd(&mut self, fd: RawFd) -> Result<u64, ProtocolError> {
+        let count = self.len() as u64 + 1;
+        self.push_back(OwnedFd::new(fd));
+        Ok(count)
+    }
+
+    fn pop_fd(&mut self) -> Option<RawFd> {
+        self.pop_front().map(|f| f.into_raw())
+    }
+
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn clear(&mut self) {
+        self.clear();
+    }
+}
+
+/// Fixed-capacity, zero-allocation RAII descriptor queue enforcing bijective ordering.
+/// Prevents kernel descriptor leaks on socket resets, connection drops, or malformed payloads.
+/// Automatically closes excess descriptors if an adversary attempts to flood SCM_RIGHTS messages.
+#[derive(Debug)]
+pub struct BijectiveFdQueue<const MAX: usize = 32> {
+    raw: [RawFd; MAX],
+    generations: [u64; MAX],
+    head: usize,
+    tail: usize,
+    count: usize,
+    next_generation: u64,
+}
+
+impl<const MAX: usize> Default for BijectiveFdQueue<MAX> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX: usize> BijectiveFdQueue<MAX> {
+    pub const fn new() -> Self {
+        Self {
+            raw: [-1; MAX],
+            generations: [0; MAX],
+            head: 0,
+            tail: 0,
+            count: 0,
+            next_generation: 1,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        MAX
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.count >= MAX
+    }
+
+    /// Pushes an incoming file descriptor into the queue, tagging it with a monotonic generation ID.
+    /// If queue is full, closes the incoming descriptor immediately to prevent kernel descriptor leaks.
+    pub fn push(&mut self, fd: RawFd) -> Result<u64, ProtocolError> {
+        if self.count >= MAX {
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            return Err(ProtocolError::FdOverflow {
+                count: self.count + 1,
+                max: MAX,
+            });
+        }
+
+        let gen = self.next_generation;
+        self.next_generation += 1;
+
+        self.raw[self.tail] = fd;
+        self.generations[self.tail] = gen;
+        self.tail = (self.tail + 1) % MAX;
+        self.count += 1;
+        Ok(gen)
+    }
+
+    /// Pops the oldest file descriptor from the queue (FIFO ordering).
+    pub fn pop(&mut self) -> Option<RawFd> {
+        if self.count == 0 {
+            return None;
+        }
+
+        let fd = self.raw[self.head];
+        self.raw[self.head] = -1;
+        self.generations[self.head] = 0;
+        self.head = (self.head + 1) % MAX;
+        self.count -= 1;
+        Some(fd)
+    }
+
+    /// Inspects the oldest descriptor without removing it.
+    pub fn peek(&self) -> Option<TaggedFd> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(TaggedFd {
+                fd: self.raw[self.head],
+                generation: self.generations[self.head],
+            })
+        }
+    }
+
+    /// Safely closes all pending descriptors and resets the queue.
+    pub fn clear(&mut self) {
+        while self.count > 0 {
+            let fd = self.raw[self.head];
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+                self.raw[self.head] = -1;
+            }
+            self.generations[self.head] = 0;
+            self.head = (self.head + 1) % MAX;
+            self.count -= 1;
+        }
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
+    }
+}
+
+impl<const MAX: usize> FdQueue for BijectiveFdQueue<MAX> {
+    fn push_fd(&mut self, fd: RawFd) -> Result<u64, ProtocolError> {
+        self.push(fd)
+    }
+
+    fn pop_fd(&mut self) -> Option<RawFd> {
+        self.pop()
+    }
+
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn clear(&mut self) {
+        self.clear();
+    }
+}
+
+impl<const MAX: usize> Drop for BijectiveFdQueue<MAX> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Fixed-capacity, zero-allocation container for SCM_RIGHTS file descriptors.
+/// Ensures automatic RAII closure of all active file descriptors upon drop.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StaticFdQueue<const MAX_FDS: usize = MAX_FDS_PER_FRAME> {
+    pub(crate) raw: [RawFd; MAX_FDS],
+    pub(crate) count: u8,
+}
+
+impl<const MAX_FDS: usize> Default for StaticFdQueue<MAX_FDS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_FDS: usize> StaticFdQueue<MAX_FDS> {
+    pub const fn new() -> Self {
+        Self {
+            raw: [-1; MAX_FDS],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn push(&mut self, fd: RawFd) -> Result<(), ProtocolError> {
+        if (self.count as usize) >= MAX_FDS {
+            return Err(ProtocolError::FdOverflow {
+                count: (self.count as usize) + 1,
+                max: MAX_FDS,
+            });
+        }
+        self.raw[self.count as usize] = fd;
+        self.count += 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<RawFd> {
+        if self.count == 0 {
+            return None;
+        }
+        let fd = self.raw[0];
+        let count = self.count as usize;
+        for i in 1..count {
+            self.raw[i - 1] = self.raw[i];
+        }
+        self.raw[count - 1] = -1;
+        self.count -= 1;
+        Some(fd)
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[RawFd] {
+        &self.raw[..self.count as usize]
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        for i in 0..self.count as usize {
+            let fd = self.raw[i];
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+                self.raw[i] = -1;
+            }
+        }
+        self.count = 0;
+    }
+}
+
+impl<const MAX_FDS: usize> std::ops::Deref for StaticFdQueue<MAX_FDS> {
+    type Target = [RawFd];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.raw[..self.count as usize]
+    }
+}
+
+impl<const MAX_FDS: usize> std::ops::DerefMut for StaticFdQueue<MAX_FDS> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let count = self.count as usize;
+        &mut self.raw[..count]
+    }
+}
+
+impl<const MAX_FDS: usize> Drop for StaticFdQueue<MAX_FDS> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Bounded Wayland payload buffer capped at `MAX_WAYLAND_FRAME_BYTES`.
+/// Allocates exact frame size instead of zero-initializing 64 KiB per small message.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StaticPayload {
+    pub(crate) buf: Vec<u8>,
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
+}
+
+impl Default for StaticPayload {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StaticPayload {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            offset: 0,
+            len: 0,
+        }
+    }
+
+    pub fn from_slice(slice: &[u8]) -> Result<Self, ProtocolError> {
+        if slice.len() > MAX_WAYLAND_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge {
+                size: slice.len(),
+                max: MAX_WAYLAND_FRAME_BYTES,
+            });
+        }
+        let mut payload = Self::new();
+        payload.set_from_slice(slice);
+        Ok(payload)
+    }
+
+    #[inline]
+    pub fn set_from_slice(&mut self, slice: &[u8]) {
+        let len = slice.len().min(MAX_WAYLAND_FRAME_BYTES);
+        self.buf.clear();
+        self.buf.extend_from_slice(&slice[..len]);
+        self.offset = 0;
+        self.len = len;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn drain(&mut self, range: std::ops::RangeTo<usize>) {
+        let count = range.end.min(self.len);
+        self.offset += count;
+        self.len -= count;
+    }
+}
+
+impl std::ops::Deref for StaticPayload {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        let start = self.offset;
+        let end = self.offset + self.len;
+        &self.buf[start..end]
+    }
+}
+
+impl std::ops::DerefMut for StaticPayload {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let start = self.offset;
+        let end = self.offset + self.len;
+        &mut self.buf[start..end]
+    }
+}
+
+/// A complete, fully assembled Wayland wire protocol frame with fixed static capacity.
+#[derive(Debug)]
+pub struct StaticWaylandFrame {
+    pub object_id: u32,
+    pub opcode: u16,
+    pub data: StaticPayload,
+    pub fds: StaticFdQueue<MAX_FDS_PER_FRAME>,
+}
+
+impl Default for StaticWaylandFrame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StaticWaylandFrame {
+    pub fn new() -> Self {
+        Self {
+            object_id: 0,
+            opcode: 0,
+            data: StaticPayload::new(),
+            fds: StaticFdQueue::new(),
+        }
+    }
+
+    pub fn from_parts(
+        object_id: u32,
+        opcode: u16,
+        data: &[u8],
+        raw_fds: &[RawFd],
+    ) -> Result<Self, ProtocolError> {
+        let payload = StaticPayload::from_slice(data)?;
+        let mut fds = StaticFdQueue::new();
+        for &fd in raw_fds {
+            fds.push(fd)?;
+        }
+        Ok(Self {
+            object_id,
+            opcode,
+            data: payload,
+            fds,
+        })
+    }
+
+    #[inline]
+    pub fn payload(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+pub type WaylandFrame = StaticWaylandFrame;
+
+/// Zero-allocation, fixed-capacity set backed by an inline array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticArraySet<T: Copy + PartialEq, const N: usize> {
+    elements: [Option<T>; N],
+    count: usize,
+}
+
+impl<T: Copy + PartialEq, const N: usize> Default for StaticArraySet<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy + PartialEq, const N: usize> StaticArraySet<T, N> {
+    pub const fn new() -> Self {
+        Self {
+            elements: [None; N],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        N
+    }
+
+    #[inline]
+    pub fn contains(&self, item: &T) -> bool {
+        self.elements
+            .iter()
+            .take(self.count)
+            .any(|el| el.as_ref() == Some(item))
+    }
+
+    #[inline]
+    pub fn push(&mut self, item: T) -> bool {
+        if self.contains(&item) {
+            return false;
+        }
+        if self.count < N {
+            self.elements[self.count] = Some(item);
+            self.count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn remove(&mut self, item: &T) -> bool {
+        for i in 0..self.count {
+            if let Some(ref val) = self.elements[i] {
+                if val == item {
+                    self.elements[i] = self.elements[self.count - 1];
+                    self.elements[self.count - 1] = None;
+                    self.count -= 1;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        for i in 0..self.count {
+            self.elements[i] = None;
+        }
+        self.count = 0;
+    }
+}
+
+/// Slot structure for the static object registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistryEntry {
+    pub key: u32,
+    pub val: WaylandInterface,
+    pub occupied: bool,
+}
+
+impl RegistryEntry {
+    pub const fn empty() -> Self {
+        Self {
+            key: 0,
+            val: WaylandInterface::Unknown,
+            occupied: false,
+        }
+    }
+}
+
+/// Zero-allocation, fixed-capacity open-addressing hash table with linear probing.
+/// Employs Knuth's multiplicative hashing: h(k) = (k * 2654435761) % CAPACITY.
+#[derive(Clone, Debug)]
+pub struct StaticObjectRegistry<const CAPACITY: usize = 512> {
+    entries: [RegistryEntry; CAPACITY],
+    count: usize,
+}
+
+impl<const CAPACITY: usize> Default for StaticObjectRegistry<CAPACITY> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const CAPACITY: usize> StaticObjectRegistry<CAPACITY> {
+    pub const fn new() -> Self {
+        Self {
+            entries: [RegistryEntry::empty(); CAPACITY],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        CAPACITY
+    }
+
+    #[inline]
+    fn hash(key: u32) -> usize {
+        (key.wrapping_mul(0x9E3779B9) as usize) % CAPACITY
+    }
+
+    pub fn insert(&mut self, key: u32, value: WaylandInterface) -> bool {
+        let start_idx = Self::hash(key);
+        for i in 0..CAPACITY {
+            let idx = (start_idx + i) % CAPACITY;
+            if !self.entries[idx].occupied {
+                self.entries[idx] = RegistryEntry {
+                    key,
+                    val: value,
+                    occupied: true,
+                };
+                self.count += 1;
+                return true;
+            } else if self.entries[idx].key == key {
+                self.entries[idx].val = value;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn get(&self, key: u32) -> Option<WaylandInterface> {
+        if self.count == 0 {
+            return None;
+        }
+        let start_idx = Self::hash(key);
+        for i in 0..CAPACITY {
+            let idx = (start_idx + i) % CAPACITY;
+            if !self.entries[idx].occupied {
+                return None;
+            }
+            if self.entries[idx].key == key {
+                return Some(self.entries[idx].val);
+            }
+        }
+        None
+    }
+
+    pub fn contains_key(&self, key: u32) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn remove(&mut self, key: u32) -> Option<WaylandInterface> {
+        if self.count == 0 {
+            return None;
+        }
+        let start_idx = Self::hash(key);
+        let mut found_idx = None;
+        for i in 0..CAPACITY {
+            let idx = (start_idx + i) % CAPACITY;
+            if !self.entries[idx].occupied {
+                return None;
+            }
+            if self.entries[idx].key == key {
+                found_idx = Some(idx);
+                break;
+            }
+        }
+        let found_idx = found_idx?;
+        let old_val = self.entries[found_idx].val;
+        self.entries[found_idx].occupied = false;
+        self.count -= 1;
+
+        // Backward shift cluster to maintain probe sequence integrity
+        let mut i = (found_idx + 1) % CAPACITY;
+        while self.entries[i].occupied {
+            let k = self.entries[i].key;
+            let v = self.entries[i].val;
+            self.entries[i].occupied = false;
+            self.count -= 1;
+            self.insert(k, v);
+            i = (i + 1) % CAPACITY;
+        }
+
+        Some(old_val)
+    }
+
+    pub fn clear(&mut self) {
+        for entry in self.entries.iter_mut() {
+            entry.occupied = false;
+        }
+        self.count = 0;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, WaylandInterface)> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| e.occupied)
+            .map(|e| (e.key, e.val))
+    }
+}
+
+/// Abstract interface lookup trait enabling polymorphic interface inspection.
+pub trait ObjectLookup {
+    fn get_interface(&self, object_id: u32) -> Option<WaylandInterface>;
+}
+
+impl<const N: usize> ObjectLookup for StaticObjectRegistry<N> {
+    fn get_interface(&self, object_id: u32) -> Option<WaylandInterface> {
+        self.get(object_id)
+    }
+}
+
+impl ObjectLookup for std::collections::HashMap<u32, WaylandInterface> {
+    fn get_interface(&self, object_id: u32) -> Option<WaylandInterface> {
+        self.get(&object_id).copied()
+    }
+}
+
+/// Parses interface name from a wl_registry.global wire frame if valid without heap allocation.
+pub fn extract_registry_global_interface(data: &[u8]) -> Option<&str> {
     if data.len() < 16 {
         return None;
     }
@@ -67,7 +771,7 @@ pub fn extract_registry_global_interface(data: &[u8]) -> Option<String> {
         return None;
     }
     let str_bytes = &data[16..16 + str_len - 1]; // omit trailing null
-    std::str::from_utf8(str_bytes).ok().map(|s| s.to_string())
+    std::str::from_utf8(str_bytes).ok()
 }
 
 /// Checks whether an interface is restricted/blacklisted by the security policy.
@@ -75,6 +779,9 @@ pub fn is_blacklisted_interface(interface: &str) -> bool {
     crate::wayland_wire::is_blacklisted_interface(interface)
         || interface.contains("screencopy")
         || interface.contains("foreign_toplevel")
+        || interface.contains("export_dmabuf")
+        || interface.contains("virtual_keyboard")
+        || interface.contains("data_control")
 }
 
 /// Standard Wayland interface categories tracked dynamically for schema dispatch.
@@ -102,6 +809,7 @@ pub enum WaylandInterface {
     WlrExportDmabuf,
     WlrScreencopy,
     XdgWmBase,
+    Censored,
     Unknown,
 }
 
@@ -118,12 +826,12 @@ impl From<usize> for FdExpectation {
     }
 }
 
-/// Parses the payload of wl_registry.bind request:
+/// Parses the payload of wl_registry.bind request without heap allocation:
 /// payload[8..12] = name (u32)
 /// payload[12..16] = str_len (u32)
 /// payload[16..16+str_len] = interface name
 /// payload[pad..] = version (u32), new_id (u32)
-pub fn parse_registry_bind_payload(data: &[u8]) -> Option<(u32, String, u32, u32)> {
+pub fn parse_registry_bind_payload(data: &[u8]) -> Option<(u32, &str, u32, u32)> {
     if data.len() < 24 {
         return None;
     }
@@ -133,7 +841,7 @@ pub fn parse_registry_bind_payload(data: &[u8]) -> Option<(u32, String, u32, u32
         return None;
     }
     let str_bytes = &data[16..16 + str_len - 1]; // omit trailing null
-    let iface = std::str::from_utf8(str_bytes).ok()?.to_string();
+    let iface = std::str::from_utf8(str_bytes).ok()?;
     let pad = (4 - (str_len % 4)) % 4;
     let version_offset = 16 + str_len + pad;
     if data.len() < version_offset + 8 {
@@ -160,34 +868,46 @@ pub struct ClientSession {
     pub server: UnixStream,
     pub client_in_buf: Vec<u8>,
     pub server_in_buf: Vec<u8>,
-    pub client_in_fds: VecDeque<OwnedFd>,
-    pub server_in_fds: VecDeque<OwnedFd>,
+    pub client_in_fds: BijectiveFdQueue<32>,
+    pub server_in_fds: BijectiveFdQueue<32>,
     pub client_out_queue: VecDeque<WaylandFrame>,
     pub server_out_queue: VecDeque<WaylandFrame>,
-    pub registry_ids: Vec<u32>, // Dynamically tracked wl_registry object IDs
-    pub object_interfaces: std::collections::HashMap<u32, WaylandInterface>,
-    pub suppressed_global_names: Vec<u32>,
+    pub registry_ids: StaticArraySet<u32, 16>, // Dynamically tracked wl_registry object IDs
+    pub object_interfaces: StaticObjectRegistry<512>,
+    pub suppressed_global_names: StaticArraySet<u32, 32>,
+    pub seal_policy: crate::BufferSealPolicy,
 }
 
 impl ClientSession {
     pub fn new(client: UnixStream, server: UnixStream) -> std::io::Result<Self> {
+        Self::new_with_seal_policy(client, server, crate::BufferSealPolicy::AutoApplySeals)
+    }
+
+    pub fn new_with_seal_policy(
+        client: UnixStream,
+        server: UnixStream,
+        seal_policy: crate::BufferSealPolicy,
+    ) -> std::io::Result<Self> {
         client.set_nonblocking(true)?;
         server.set_nonblocking(true)?;
-        let mut object_interfaces = std::collections::HashMap::new();
+        let mut object_interfaces = StaticObjectRegistry::new();
         object_interfaces.insert(1, WaylandInterface::Display);
-        object_interfaces.insert(2, WaylandInterface::Registry);
+        // Do NOT hardcode object ID 2 as wl_registry: clients may call wl_display.sync first.
+        // Registry IDs are tracked dynamically from wl_display.get_registry (object 1, opcode 1).
+        let registry_ids = StaticArraySet::new();
         Ok(Self {
             client,
             server,
             client_in_buf: Vec::with_capacity(MAX_READ_CHUNK),
             server_in_buf: Vec::with_capacity(MAX_READ_CHUNK),
-            client_in_fds: VecDeque::new(),
-            server_in_fds: VecDeque::new(),
+            client_in_fds: BijectiveFdQueue::new(),
+            server_in_fds: BijectiveFdQueue::new(),
             client_out_queue: VecDeque::new(),
             server_out_queue: VecDeque::new(),
-            registry_ids: vec![2],
+            registry_ids,
             object_interfaces,
-            suppressed_global_names: Vec::new(),
+            suppressed_global_names: StaticArraySet::new(),
+            seal_policy,
         })
     }
 
@@ -197,17 +917,19 @@ impl ClientSession {
 
     /// Evaluates exact number of SCM_RIGHTS file descriptors expected for a given message
     /// based on interface schema rules.
-    pub fn resolve_expected_fds(
-        interfaces: &std::collections::HashMap<u32, WaylandInterface>,
+    pub fn resolve_expected_fds<L: ObjectLookup + ?Sized>(
+        interfaces: &L,
         obj_id: u32,
         opcode: u16,
         is_server_to_client: bool,
     ) -> FdExpectation {
         let iface = interfaces
-            .get(&obj_id)
-            .copied()
+            .get_interface(obj_id)
             .unwrap_or(WaylandInterface::Unknown);
         match (iface, opcode, is_server_to_client) {
+            // Censored interface: strictly 0 FDs
+            (WaylandInterface::Censored, _, _) => FdExpectation::Exact(0),
+
             // Server to Client (Known 1 FD):
             // wl_keyboard.keymap: opcode 0 -> 1 FD
             (WaylandInterface::Keyboard, 0, true) => FdExpectation::Exact(1),
@@ -269,10 +991,20 @@ impl ClientSession {
     }
 
     /// Read incoming bytes and SCM_RIGHTS file descriptors safely from a socket.
-    pub fn pump_read(
+    pub fn pump_read<Q: FdQueue>(
         sock: RawFd,
         buf: &mut Vec<u8>,
-        fd_queue: &mut VecDeque<OwnedFd>,
+        fd_queue: &mut Q,
+    ) -> Result<bool, Errno> {
+        Self::pump_read_with_policy(sock, buf, fd_queue, crate::BufferSealPolicy::Disabled)
+    }
+
+    /// Read incoming bytes and SCM_RIGHTS file descriptors while enforcing `seal_policy`.
+    pub fn pump_read_with_policy<Q: FdQueue>(
+        sock: RawFd,
+        buf: &mut Vec<u8>,
+        fd_queue: &mut Q,
+        seal_policy: crate::BufferSealPolicy,
     ) -> Result<bool, Errno> {
         let mut temp_buf = [0u8; MAX_READ_CHUNK];
         let bytes_read;
@@ -296,7 +1028,17 @@ impl ClientSession {
                 for cmsg in cmsgs {
                     if let ControlMessageOwned::ScmRights(fds) = cmsg {
                         for fd in fds {
-                            fd_queue.push_back(OwnedFd::new(fd));
+                            if seal_policy != crate::BufferSealPolicy::Disabled
+                                && crate::wayland_wire::inspect_and_enforce_fd(fd, seal_policy)
+                                    .is_err()
+                            {
+                                unsafe { libc::close(fd) };
+                                return Err(Errno::EPROTO);
+                            }
+                            if fd_queue.push_fd(fd).is_err() {
+                                // Fail closed rather than desynchronizing bytes from dropped FDs.
+                                return Err(Errno::ENOBUFS);
+                            }
                         }
                     }
                 }
@@ -308,16 +1050,16 @@ impl ClientSession {
     }
 
     /// Extracts complete frames from buffer without stripping or leaking fragmented streams.
-    /// File descriptors are assigned strictly according to schema expectation, and unmodeled
-    /// extensions dynamically consume waiting FDs to prevent permanent stream desynchronization.
-    pub fn extract_frames<F, E>(
+    /// Oversized frames fail closed (clearing buffer and FD queue) instead of corrupting alignment.
+    pub fn extract_frames<F, E, Q>(
         buf: &mut Vec<u8>,
-        fd_queue: &mut VecDeque<OwnedFd>,
+        fd_queue: &mut Q,
         expected_fds_fn: F,
     ) -> Vec<WaylandFrame>
     where
         F: Fn(u32, u16) -> E,
         E: Into<FdExpectation>,
+        Q: FdQueue,
     {
         let mut frames = Vec::new();
 
@@ -326,8 +1068,8 @@ impl ClientSession {
             let opcode = u16::from_ne_bytes([buf[4], buf[5]]);
             let size = u16::from_ne_bytes([buf[6], buf[7]]) as usize;
 
-            if size < 8 {
-                // Fatal protocol framing corruption: terminate buffer safely
+            if !(8..=MAX_WAYLAND_FRAME_BYTES).contains(&size) {
+                // Fatal protocol framing violation: do NOT drain only 8 bytes (causes framing confusion).
                 buf.clear();
                 fd_queue.clear();
                 return frames;
@@ -338,32 +1080,26 @@ impl ClientSession {
                 break;
             }
 
-            let frame_payload = buf.drain(..size).collect::<Vec<u8>>();
             let expectation: FdExpectation = expected_fds_fn(obj_id, opcode).into();
+            // Do NOT speculatively steal FDs for unknown/unmodeled extensions — most take 0 FDs.
             let expected_fds = match expectation {
                 FdExpectation::Exact(n) => n,
-                FdExpectation::Unknown => {
-                    if !fd_queue.is_empty() {
-                        1
-                    } else {
-                        0
-                    }
-                }
+                FdExpectation::Unknown => 0,
             };
-            let mut frame_fds = Vec::with_capacity(expected_fds);
+
+            let mut frame = StaticWaylandFrame::new();
+            frame.object_id = obj_id;
+            frame.opcode = opcode;
+            frame.data.set_from_slice(&buf[..size]);
+            buf.drain(..size);
 
             for _ in 0..expected_fds {
-                if let Some(fd) = fd_queue.pop_front() {
-                    frame_fds.push(fd);
+                if let Some(fd) = fd_queue.pop_fd() {
+                    let _ = frame.fds.push(fd);
                 }
             }
 
-            frames.push(WaylandFrame {
-                object_id: obj_id,
-                opcode,
-                data: frame_payload,
-                fds: frame_fds,
-            });
+            frames.push(frame);
         }
 
         frames
@@ -373,12 +1109,12 @@ impl ClientSession {
     pub fn pump_write(sock: RawFd, queue: &mut VecDeque<WaylandFrame>) -> Result<(), Errno> {
         while let Some(frame) = queue.front_mut() {
             let iov = [IoSlice::new(&frame.data)];
-            let raw_fds: Vec<RawFd> = frame.fds.iter().map(|f| f.0).collect();
+            let raw_fds = frame.fds.as_slice();
 
             let res = if raw_fds.is_empty() {
                 sendmsg::<()>(sock, &iov, &[], MsgFlags::empty(), None)
             } else {
-                let cmsg = [ControlMessage::ScmRights(&raw_fds)];
+                let cmsg = [ControlMessage::ScmRights(raw_fds)];
                 sendmsg::<()>(sock, &iov, &cmsg, MsgFlags::empty(), None)
             };
 
@@ -403,10 +1139,11 @@ impl ClientSession {
 
     /// Read and queue frames from client to server.
     pub fn step_client_in(&mut self) -> Result<bool, Errno> {
-        let ok = Self::pump_read(
+        let ok = Self::pump_read_with_policy(
             self.client.as_raw_fd(),
             &mut self.client_in_buf,
             &mut self.client_in_fds,
+            self.seal_policy,
         )?;
         if !ok {
             return Ok(false);
@@ -420,6 +1157,15 @@ impl ClientSession {
         );
 
         for frame in frames {
+            // Immediate censorship drop: Swallow client frames targeting censored objects
+            if let Some(WaylandInterface::Censored) = self.object_interfaces.get(frame.object_id) {
+                println!(
+                    "\x1b[1;33m[kurogane-proxy]\x1b[0m SWALLOWED client request to censored object ID: {}",
+                    frame.object_id
+                );
+                continue;
+            }
+
             // 1. Client requests creating wl_registry (wl_display@1 opcode 1)
             if frame.object_id == 1 && frame.opcode == 1 && frame.data.len() >= 12 {
                 let new_id = u32::from_ne_bytes([
@@ -428,18 +1174,29 @@ impl ClientSession {
                     frame.data[10],
                     frame.data[11],
                 ]);
-                if !self.registry_ids.contains(&new_id) {
-                    self.registry_ids.push(new_id);
-                }
+                self.registry_ids.push(new_id);
                 self.object_interfaces
                     .insert(new_id, WaylandInterface::Registry);
             }
             // 2. Client binds global on wl_registry: wl_registry.bind (opcode 0)
             else if self.registry_ids.contains(&frame.object_id) && frame.opcode == 0 {
-                if let Some((_name, iface_str, _version, new_id)) =
+                if let Some((name, iface_str, _version, new_id)) =
                     parse_registry_bind_payload(&frame.data)
                 {
-                    let iface = match iface_str.as_str() {
+                    // If name is suppressed or interface is blacklisted: censor and drop!
+                    if self.suppressed_global_names.contains(&name)
+                        || is_blacklisted_interface(iface_str)
+                    {
+                        println!(
+                            "\x1b[1;33m[kurogane-proxy]\x1b[0m BLOCKED adversarial wl_registry.bind: '{}' (name: {}, new_id: {})",
+                            iface_str, name, new_id
+                        );
+                        self.object_interfaces
+                            .insert(new_id, WaylandInterface::Censored);
+                        continue; // Drop the bind frame! Never reaches the compositor!
+                    }
+
+                    let iface = match iface_str {
                         "wl_compositor" => WaylandInterface::Compositor,
                         "wl_subcompositor" => WaylandInterface::Subcompositor,
                         "wl_shm" => WaylandInterface::Shm,
@@ -456,7 +1213,7 @@ impl ClientSession {
                 }
             }
             // 3. Sub-constructors from known interfaces
-            else if let Some(&parent_iface) = self.object_interfaces.get(&frame.object_id) {
+            else if let Some(parent_iface) = self.object_interfaces.get(frame.object_id) {
                 match parent_iface {
                     WaylandInterface::Compositor if frame.opcode == 0 && frame.data.len() >= 12 => {
                         let new_id = u32::from_ne_bytes([
@@ -533,6 +1290,9 @@ impl ClientSession {
                 }
             }
 
+            if self.server_out_queue.len() >= MAX_QUEUED_FRAMES {
+                return Err(Errno::ENOBUFS);
+            }
             self.server_out_queue.push_back(frame);
         }
 
@@ -541,10 +1301,11 @@ impl ClientSession {
 
     /// Read and queue frames from server to client with security censorship.
     pub fn step_server_in(&mut self) -> Result<bool, Errno> {
-        let ok = Self::pump_read(
+        let ok = Self::pump_read_with_policy(
             self.server.as_raw_fd(),
             &mut self.server_in_buf,
             &mut self.server_in_fds,
+            self.seal_policy,
         )?;
         if !ok {
             return Ok(false);
@@ -558,12 +1319,31 @@ impl ClientSession {
         );
 
         for frame in frames {
-            // Filter global events from recognized wl_registry objects
-            if self.registry_ids.contains(&frame.object_id) {
+            // Reclaim deleted object IDs (wl_display.delete_id, object 1, opcode 1)
+            if frame.object_id == 1 && frame.opcode == 1 && frame.data.len() >= 12 {
+                let deleted_id = u32::from_ne_bytes([
+                    frame.data[8],
+                    frame.data[9],
+                    frame.data[10],
+                    frame.data[11],
+                ]);
+                self.object_interfaces.remove(deleted_id);
+                self.registry_ids.remove(&deleted_id);
+            }
+            // Filter global events from recognized wl_registry objects, and fail closed
+            // for object_id=2 when it has not been bound to a known non-registry interface
+            // (e.g., compositor emits globals on default registry ID 2 without prior get_registry).
+            else if self.registry_ids.contains(&frame.object_id)
+                || (frame.object_id == 2
+                    && matches!(
+                        self.object_interfaces.get(2),
+                        None | Some(WaylandInterface::Registry) | Some(WaylandInterface::Unknown)
+                    ))
+            {
                 if frame.opcode == 0 {
                     // wl_registry.global
                     if let Some(interface) = extract_registry_global_interface(&frame.data) {
-                        if is_blacklisted_interface(&interface) {
+                        if is_blacklisted_interface(interface) {
                             let name = if frame.data.len() >= 12 {
                                 u32::from_ne_bytes([
                                     frame.data[8],
@@ -593,10 +1373,7 @@ impl ClientSession {
                             frame.data[10],
                             frame.data[11],
                         ]);
-                        if let Some(pos) =
-                            self.suppressed_global_names.iter().position(|&n| n == name)
-                        {
-                            self.suppressed_global_names.swap_remove(pos);
+                        if self.suppressed_global_names.remove(&name) {
                             println!(
                                 "\x1b[1;33m[kurogane-proxy]\x1b[0m CENSORED global_remove for previously censored global name: {}",
                                 name
@@ -605,7 +1382,7 @@ impl ClientSession {
                         }
                     }
                 }
-            } else if let Some(&parent_iface) = self.object_interfaces.get(&frame.object_id) {
+            } else if let Some(parent_iface) = self.object_interfaces.get(frame.object_id) {
                 // Compositor event data_offer
                 if parent_iface == WaylandInterface::DataDevice
                     && frame.opcode == 0
@@ -622,6 +1399,9 @@ impl ClientSession {
                 }
             }
 
+            if self.client_out_queue.len() >= MAX_QUEUED_FRAMES {
+                return Err(Errno::ENOBUFS);
+            }
             self.client_out_queue.push_back(frame);
         }
 
@@ -798,6 +1578,341 @@ mod tests {
             extracted[1].fds.len(),
             1,
             "wl_keyboard.keymap must receive exactly 1 FD!"
+        );
+    }
+
+    #[test]
+    fn test_static_payload_drain_zero_copy_offset() {
+        let sample = b"0123456789abcdef";
+        let mut payload = StaticPayload::from_slice(sample).unwrap();
+        assert_eq!(payload.len(), 16);
+        assert_eq!(&payload[..], sample);
+
+        // Zero-copy drain of 4 bytes
+        payload.drain(..4);
+        assert_eq!(payload.len(), 12);
+        assert_eq!(&payload[..], b"456789abcdef");
+
+        // Drain remaining
+        payload.drain(..12);
+        assert_eq!(payload.len(), 0);
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn test_static_fd_queue_raii_closes_fds() {
+        let mut pipe = [-1; 2];
+        unsafe {
+            libc::pipe(pipe.as_mut_ptr());
+        }
+
+        {
+            let mut q = StaticFdQueue::<8>::new();
+            assert_eq!(q.len(), 0);
+            assert!(q.is_empty());
+            q.push(pipe[0]).unwrap();
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0], pipe[0]);
+            // Dropping q must close pipe[0]
+        }
+
+        // pipe[0] should now be closed
+        let res = unsafe { libc::close(pipe[0]) };
+        assert_eq!(res, -1);
+        assert_eq!(nix::errno::Errno::last(), Errno::EBADF);
+
+        unsafe {
+            libc::close(pipe[1]);
+        }
+    }
+
+    #[test]
+    fn test_frame_too_large_rejection_without_drop() {
+        let mut buf = Vec::new();
+        let mut fds = VecDeque::new();
+
+        // 1. Oversized frame: size = 65535 + 8 (too large for standard frame)
+        // Wayland size field is u16, max 65535, but let's test a frame header with size=65535 > MAX_WAYLAND_FRAME_BYTES if configured
+        let mut oversized_hdr = [0u8; 8];
+        oversized_hdr[0..4].copy_from_slice(&10u32.to_ne_bytes()); // obj 10
+        oversized_hdr[4..6].copy_from_slice(&1u16.to_ne_bytes()); // opcode 1
+        oversized_hdr[6..8].copy_from_slice(&65535u16.to_ne_bytes()); // 65535
+        buf.extend_from_slice(&oversized_hdr);
+
+        // 2. Normal valid frame following it: size = 12
+        let mut valid_frame = [0u8; 12];
+        valid_frame[0..4].copy_from_slice(&20u32.to_ne_bytes()); // obj 20
+        valid_frame[4..6].copy_from_slice(&2u16.to_ne_bytes()); // opcode 2
+        valid_frame[6..8].copy_from_slice(&12u16.to_ne_bytes()); // size 12
+        valid_frame[8..12].copy_from_slice(&99u32.to_ne_bytes());
+        buf.extend_from_slice(&valid_frame);
+
+        // Oversized frame fails closed (clears buffer & FD queue) to prevent framing confusion.
+        let frames = ClientSession::extract_frames(&mut buf, &mut fds, |_, _| 0);
+        assert_eq!(frames.len(), 0);
+        assert_eq!(buf.len(), 0);
+    }
+
+    #[test]
+    fn test_bijective_fd_queue_fifo_and_generation() {
+        let mut q = BijectiveFdQueue::<4>::new();
+        assert_eq!(q.len(), 0);
+        assert!(q.is_empty());
+
+        let gen1 = q.push(101).unwrap();
+        let gen2 = q.push(102).unwrap();
+        assert_eq!(gen1, 1);
+        assert_eq!(gen2, 2);
+        assert_eq!(q.len(), 2);
+
+        let peeked = q.peek().unwrap();
+        assert_eq!(peeked.fd, 101);
+        assert_eq!(peeked.generation, 1);
+
+        assert_eq!(q.pop(), Some(101));
+        assert_eq!(q.pop(), Some(102));
+        assert_eq!(q.pop(), None);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn test_bijective_fd_queue_overflow_defense_closes_excess_fds() {
+        let mut q = BijectiveFdQueue::<2>::new();
+        let mut pipe1 = [-1; 2];
+        let mut pipe2 = [-1; 2];
+        let mut pipe3 = [-1; 2];
+
+        unsafe {
+            libc::pipe(pipe1.as_mut_ptr());
+            libc::pipe(pipe2.as_mut_ptr());
+            libc::pipe(pipe3.as_mut_ptr());
+        }
+
+        // Slot 1 and 2 succeed
+        assert!(q.push(pipe1[0]).is_ok());
+        assert!(q.push(pipe2[0]).is_ok());
+        assert_eq!(q.len(), 2);
+        assert!(q.is_full());
+
+        // Slot 3 overflows: MUST close pipe3[0] immediately to avoid descriptor leak!
+        let err = q.push(pipe3[0]);
+        assert!(matches!(
+            err,
+            Err(ProtocolError::FdOverflow { count: 3, max: 2 })
+        ));
+
+        // Verifying pipe3[0] was immediately closed by the overflow defense
+        let res = unsafe { libc::close(pipe3[0]) };
+        assert_eq!(res, -1, "Excess descriptor must be closed on overflow");
+        assert_eq!(nix::errno::Errno::last(), Errno::EBADF);
+
+        // Clean up remaining test write ends
+        unsafe {
+            libc::close(pipe1[1]);
+            libc::close(pipe2[1]);
+            libc::close(pipe3[1]);
+        }
+    }
+
+    #[test]
+    fn test_bijective_fd_queue_drop_cleans_up_all_pending_fds() {
+        let mut pipe = [-1; 2];
+        unsafe {
+            libc::pipe(pipe.as_mut_ptr());
+        }
+
+        {
+            let mut q = BijectiveFdQueue::<8>::new();
+            q.push(pipe[0]).unwrap();
+            assert_eq!(q.len(), 1);
+            // Dropping q must close pipe[0]
+        }
+
+        // pipe[0] should now be closed
+        let res = unsafe { libc::close(pipe[0]) };
+        assert_eq!(res, -1);
+        assert_eq!(nix::errno::Errno::last(), Errno::EBADF);
+
+        unsafe {
+            libc::close(pipe[1]);
+        }
+    }
+
+    #[test]
+    fn test_static_object_registry_knuth_hashing_and_rehash() {
+        let mut reg = StaticObjectRegistry::<64>::new();
+        assert_eq!(reg.len(), 0);
+        assert!(reg.is_empty());
+
+        // Insert elements
+        assert!(reg.insert(1, WaylandInterface::Display));
+        assert!(reg.insert(2, WaylandInterface::Registry));
+        assert!(reg.insert(10, WaylandInterface::Compositor));
+        assert!(reg.insert(74, WaylandInterface::Surface)); // 74 % 64 = 10, collision test with 10
+
+        assert_eq!(reg.len(), 4);
+        assert_eq!(reg.get(1), Some(WaylandInterface::Display));
+        assert_eq!(reg.get(2), Some(WaylandInterface::Registry));
+        assert_eq!(reg.get(10), Some(WaylandInterface::Compositor));
+        assert_eq!(reg.get(74), Some(WaylandInterface::Surface));
+        assert_eq!(reg.get(999), None);
+
+        // Update existing key
+        assert!(reg.insert(10, WaylandInterface::Seat));
+        assert_eq!(reg.len(), 4);
+        assert_eq!(reg.get(10), Some(WaylandInterface::Seat));
+
+        // Remove element and verify linear probe cluster integrity
+        assert_eq!(reg.remove(10), Some(WaylandInterface::Seat));
+        assert_eq!(reg.len(), 3);
+        assert_eq!(reg.get(10), None);
+        assert_eq!(reg.get(74), Some(WaylandInterface::Surface)); // Still reachable after backward shift!
+
+        // Clear
+        reg.clear();
+        assert_eq!(reg.len(), 0);
+        assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn test_static_array_set_basic() {
+        let mut set = StaticArraySet::<u32, 4>::new();
+        assert_eq!(set.len(), 0);
+        assert!(set.is_empty());
+
+        assert!(set.push(10));
+        assert!(set.push(20));
+        assert!(!set.push(10)); // Duplicate rejected
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&10));
+        assert!(set.contains(&20));
+        assert!(!set.contains(&30));
+
+        assert!(set.remove(&10));
+        assert_eq!(set.len(), 1);
+        assert!(!set.contains(&10));
+        assert!(set.contains(&20));
+    }
+
+    #[test]
+    fn test_adversarial_bind_censorship_and_swallow() {
+        let (c1, _c2) = UnixStream::pair().unwrap();
+        let (s1, _s2) = UnixStream::pair().unwrap();
+        let mut session = ClientSession::new(c1, s1).unwrap();
+        // Register wl_registry @ 2 explicitly (mirrors wl_display.get_registry).
+        session.registry_ids.push(2);
+        session
+            .object_interfaces
+            .insert(2, WaylandInterface::Registry);
+
+        // Adversary sends wl_registry.bind targeting zwlr_screencopy_manager_v1 with new_id = 100
+        let iface = "zwlr_screencopy_manager_v1\0";
+        let str_len = iface.len() as u32;
+        let pad = (4 - (str_len % 4)) % 4;
+        let total_size = (8 + 4 + 4 + str_len + pad + 8) as u16;
+
+        let mut bind_req = Vec::new();
+        bind_req.extend_from_slice(&2u32.to_ne_bytes()); // object_id = 2 (wl_registry)
+        bind_req.extend_from_slice(&0u16.to_ne_bytes()); // opcode = 0 (bind)
+        bind_req.extend_from_slice(&total_size.to_ne_bytes()); // size
+        bind_req.extend_from_slice(&99u32.to_ne_bytes()); // global name = 99
+        bind_req.extend_from_slice(&str_len.to_ne_bytes()); // interface string length
+        bind_req.extend_from_slice(iface.as_bytes()); // interface name
+        bind_req.resize(bind_req.len() + pad as usize, 0); // padding
+        bind_req.extend_from_slice(&1u32.to_ne_bytes()); // version = 1
+        bind_req.extend_from_slice(&100u32.to_ne_bytes()); // new_id = 100
+
+        session.client_in_buf.extend_from_slice(&bind_req);
+        let res = session.step_client_in();
+        assert!(res.is_ok());
+
+        // 1. Bind frame MUST BE DROPPED: Never forwarded to compositor
+        assert_eq!(
+            session.server_out_queue.len(),
+            0,
+            "Blacklisted bind must not be forwarded"
+        );
+
+        // 2. new_id 100 MUST be registered as Censored
+        assert_eq!(
+            session.object_interfaces.get(100),
+            Some(WaylandInterface::Censored)
+        );
+
+        // 3. Subsequent adversary requests targeting object 100 MUST BE SWALLOWED
+        let mut sub_req = Vec::new();
+        sub_req.extend_from_slice(&100u32.to_ne_bytes()); // object_id = 100
+        sub_req.extend_from_slice(&0u16.to_ne_bytes()); // opcode = 0 (e.g. capture_output)
+        sub_req.extend_from_slice(&8u16.to_ne_bytes()); // size = 8
+        session.client_in_buf.extend_from_slice(&sub_req);
+
+        let res2 = session.step_client_in();
+        assert!(res2.is_ok());
+        assert_eq!(
+            session.server_out_queue.len(),
+            0,
+            "Requests to censored objects must be swallowed"
+        );
+    }
+
+    #[test]
+    fn test_adversarial_bind_to_suppressed_global_name_is_blocked() {
+        let (c1, _c2) = UnixStream::pair().unwrap();
+        let (s1, _s2) = UnixStream::pair().unwrap();
+        let mut session = ClientSession::new(c1, s1).unwrap();
+        // Register wl_registry @ 2 explicitly (mirrors wl_display.get_registry).
+        session.registry_ids.push(2);
+        session
+            .object_interfaces
+            .insert(2, WaylandInterface::Registry);
+
+        // 1. Server announces restricted global name 55 (wlr_screencopy_unstable_v1)
+        let iface = "wlr_screencopy_unstable_v1\0";
+        let str_len = iface.len() as u32;
+        let pad = (4 - (str_len % 4)) % 4;
+        let total_size = (8 + 4 + 4 + str_len + pad + 4) as u16;
+
+        let mut event = Vec::new();
+        event.extend_from_slice(&2u32.to_ne_bytes()); // wl_registry @ 2
+        event.extend_from_slice(&0u16.to_ne_bytes()); // opcode 0: global
+        event.extend_from_slice(&total_size.to_ne_bytes());
+        event.extend_from_slice(&55u32.to_ne_bytes()); // name: 55
+        event.extend_from_slice(&str_len.to_ne_bytes());
+        event.extend_from_slice(iface.as_bytes());
+        event.resize(event.len() + pad as usize, 0);
+        event.extend_from_slice(&1u32.to_ne_bytes()); // version
+
+        session.server_in_buf.extend_from_slice(&event);
+        let _ = session.step_server_in();
+
+        assert!(session.suppressed_global_names.contains(&55));
+        assert_eq!(session.client_out_queue.len(), 0);
+
+        // 2. Client attempts to bind global 55 using a spoofed interface name
+        let spoofed_iface = "custom_benign_protocol\0";
+        let s_len = spoofed_iface.len() as u32;
+        let s_pad = (4 - (s_len % 4)) % 4;
+        let s_total = (8 + 4 + 4 + s_len + s_pad + 8) as u16;
+
+        let mut bind_req = Vec::new();
+        bind_req.extend_from_slice(&2u32.to_ne_bytes()); // wl_registry @ 2
+        bind_req.extend_from_slice(&0u16.to_ne_bytes()); // opcode 0: bind
+        bind_req.extend_from_slice(&s_total.to_ne_bytes());
+        bind_req.extend_from_slice(&55u32.to_ne_bytes()); // suppressed name 55!
+        bind_req.extend_from_slice(&s_len.to_ne_bytes());
+        bind_req.extend_from_slice(spoofed_iface.as_bytes());
+        bind_req.resize(bind_req.len() + s_pad as usize, 0);
+        bind_req.extend_from_slice(&1u32.to_ne_bytes());
+        bind_req.extend_from_slice(&200u32.to_ne_bytes()); // new_id = 200
+
+        session.client_in_buf.extend_from_slice(&bind_req);
+        let _ = session.step_client_in();
+
+        // Must be dropped and registered as Censored because name 55 is suppressed!
+        assert_eq!(session.server_out_queue.len(), 0);
+        assert_eq!(
+            session.object_interfaces.get(200),
+            Some(WaylandInterface::Censored)
         );
     }
 }

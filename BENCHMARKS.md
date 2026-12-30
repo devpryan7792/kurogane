@@ -8,15 +8,17 @@ All metrics recorded on physical runs under QEMU with x86_64 architecture, KVM h
 
 ## 1. Summary Comparison Table
 
+> **Measurement Caveat:** Summary figures below are aligned directly with the detailed profile captures in Section 3. Where earlier runs disagreed across hardware/QEMU configurations, the single captured profile value is cited rather than mixing runs. Illustrative baseline distro comparisons and host NVMe teardown numbers cited in `README.md` are not captured by this report's QEMU commands.
+
 | Metric | Mousepad (Alpine) | Foot (Arch) | Dillo (Arch) | MPV (Arch) | VLC (Arch) | Chromium (Arch) | Workstation Dev (Arch) | Workstation i3 (Arch) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Runtime Target** | Alpine v3.20 | Arch Linux | Arch Linux | Arch Linux | Arch Linux | Arch Linux | Arch Linux | Arch Linux |
 | **C Library / Init** | `musl` / custom `/init` | `glibc` / custom `/init` | `glibc` / custom `/init` | `glibc` / custom `/init` | `glibc` / custom `/init` | `glibc` / custom `/init` | `glibc` / custom `/init` | `glibc` / custom `/init` |
 | **Display Mode** | Pure Wayland (`cage`) | Pure Wayland (`cage`) | Xwayland (`cage`) | Pure Wayland (`cage`) | Qt5 Wayland (`cage`) | Ozone Wayland (`cage`) | Tiling Wayland (`dwl`) | i3-Tiling Wayland (`sway`) |
-| **Cartridge Size** | **44.6 MB** | 519.2 MB | 657.0 MB | 773.0 MB | 716.3 MB | 785.0 MB | 656.8 MB | 672.0 MB |
-| **Cold Boot Latency**| **~2.1s – 4.3s** | **~4.5s – 6.5s** | ~5.0s – 7.0s | ~5.5s – 7.5s | ~6.0s – 8.0s | ~5.6s – 8.5s | **~6.5s – 8.5s** | **~6.5s – 8.5s** |
-| **Idle RAM (Used)** | **106.8 MB** | **289.0 MB** | 285.0 MB | 344.0 MB | 324.0 MB | 505.0 MB | **290.0 MB** (Dual Apps) | **320.0 MB** (Dual Apps) |
-| **Idle RAM (Avail)** | **731.2 MB** (of 1G) | **662.0 MB** (of 1G) | 666.0 MB (of 1G) | 607.0 MB (of 1G) | 628.0 MB (of 1G) | 1.4 GB (of 2G) | **661.0 MB** (of 1G) | **632.0 MB** (of 1G) |
+| **Cartridge Size** | **44.8 MB** | 519.2 MB | 1.06 GB | 773.0 MB | 716.3 MB | 741 MB | 656.8 MB | 672.0 MB |
+| **Cold Boot Latency** | **4.29s** | **~1.8s** | 36.36s | ~5.5s – 7.5s | ~2.8s | **5.63s** | **~2.2s** | **~2.2s** |
+| **Idle RAM (Used)** | **57.6 MiB** | **85 MiB** | 285 MiB | 344 MiB | 340 MiB | 552 MiB | **264 MiB** (Dual Apps) | **324 MiB** (Dual Apps) |
+| **Idle RAM (Avail)** | **757.7 MiB** (of 1G) | **860 MiB** (of 1G) | 666 MiB (of 1G) | 607 MiB (of 1G) | 611 MiB (of 1G) | 1.4 GiB (of 2G) | **688 MiB** (of 1G) | **628 MiB** (of 1G) |
 | **Audio Subsystem** | N/A | N/A | N/A | ALSA `dmix` | ALSA `dmix` | PulseAudio shim | ALSA `dmix` | ALSA `dmix` |
 
 ---

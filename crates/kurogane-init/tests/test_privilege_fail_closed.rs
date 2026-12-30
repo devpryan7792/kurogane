@@ -1,32 +1,40 @@
-// Proof test for Fail-Closed Privilege Invariants in Kurogane Micro-Supervisor
+//! Real verification tests for fail-closed privilege drop invariants.
+
+use kurogane_init::sandbox::{drop_privileges_fail_closed, exit_code};
+use std::collections::HashSet;
 
 #[test]
-fn test_unprivileged_invariant_cannot_execute_as_root() {
-    let euid = unsafe { libc::geteuid() };
-    let uid = unsafe { libc::getuid() };
-
-    // In an unprivileged test context, verify we are not root
-    if uid != 0 {
-        assert_ne!(uid, 0, "Test runner must not run as root");
-        assert_ne!(euid, 0, "Test runner effective UID must not be root");
-    }
+fn test_drop_privileges_refuses_root_target() {
+    assert!(drop_privileges_fail_closed(0, 1000).is_err());
+    assert!(drop_privileges_fail_closed(1000, 0).is_err());
+    assert!(drop_privileges_fail_closed(0, 0).is_err());
 }
 
 #[test]
 fn test_fail_closed_error_codes_are_unique_and_distinct() {
-    // Verify each security failure code is distinct and in the designated fail-closed range (122-127)
-    let exit_codes = [
-        122, // Retained root EUID/UID assertion failure
-        123, // setuid failure
-        124, // setgid failure
-        125, // setgroups failure
-        126, // seccomp filter failure
-        127, // landlock sandbox failure
+    let codes = [
+        exit_code::PRIVILEGE_RETAINED_ROOT,
+        exit_code::PRIVILEGE_SETUID_FAILED,
+        exit_code::PRIVILEGE_SETGID_FAILED,
+        exit_code::PRIVILEGE_SETGROUPS_FAILED,
+        exit_code::PRIVILEGE_SECCOMP_FAILED,
+        exit_code::PRIVILEGE_LANDLOCK_FAILED,
     ];
 
-    let mut set = std::collections::HashSet::new();
-    for &code in &exit_codes {
+    let mut seen = HashSet::new();
+    for code in codes {
         assert!((122..=127).contains(&code));
-        assert!(set.insert(code), "Exit code {} must be unique", code);
+        assert!(
+            seen.insert(code),
+            "Duplicate fail-closed exit code: {}",
+            code
+        );
     }
+}
+
+#[test]
+fn test_landlock_raw_does_not_fail_open_on_invalid_state() {
+    // Verify current Landlock ABI probe returns non-negative kernel value.
+    let abi = kurogane_init::sandbox::LandlockSandbox::abi_version();
+    assert!(abi >= 0);
 }

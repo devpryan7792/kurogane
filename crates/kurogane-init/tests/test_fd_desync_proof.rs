@@ -1,5 +1,6 @@
 use kurogane_init::wayland_engine::{ClientSession, OwnedFd};
 use std::collections::VecDeque;
+use std::os::unix::io::AsRawFd;
 
 #[test]
 fn prove_wayland_fd_desynchronization_bug_resolved() {
@@ -73,11 +74,11 @@ fn prove_unmodeled_extension_fd_does_not_desync_keyboard_keymap() {
     use kurogane_init::wayland_engine::WaylandInterface;
     use std::collections::HashMap;
 
-    // Interface map: ID 4 is Keyboard, ID 99 is completely UNMODELED extension
+    // Interface map: ID 4 is Keyboard, ID 99 is an unmodeled 0-FD extension event
     let mut interfaces = HashMap::new();
     interfaces.insert(4, WaylandInterface::Keyboard);
 
-    // Frame 1: Unmodeled extension (Object ID 99, Opcode 0, Size 8)
+    // Frame 1: Unmodeled 0-FD extension (Object ID 99, Opcode 0, Size 8)
     let frame1_bytes = [
         99, 0, 0, 0, // object_id = 99 (unknown extension)
         0, 0, // opcode = 0
@@ -96,25 +97,20 @@ fn prove_unmodeled_extension_fd_does_not_desync_keyboard_keymap() {
     in_buf.extend_from_slice(&frame1_bytes);
     in_buf.extend_from_slice(&frame2_bytes);
 
-    // Two distinct OS pipes: Pipe 1 for unmodeled extension, Pipe 2 for keymap
+    // Single OS pipe belonging to wl_keyboard.keymap
     let mut pipe1 = [-1; 2];
-    let mut pipe2 = [-1; 2];
     unsafe {
         libc::pipe(pipe1.as_mut_ptr());
-        libc::pipe(pipe2.as_mut_ptr());
     }
 
     let mut in_fds = VecDeque::new();
     in_fds.push_back(OwnedFd::new(pipe1[0]));
-    in_fds.push_back(OwnedFd::new(pipe2[0]));
 
     unsafe {
         libc::close(pipe1[1]);
-        libc::close(pipe2[1]);
     }
 
-    let p1_read_fd = pipe1[0];
-    let p2_read_fd = pipe2[0];
+    let keymap_fd = pipe1[0];
 
     // Extract frames using the live resolve_expected_fds implementation
     let extracted = ClientSession::extract_frames(&mut in_buf, &mut in_fds, |id, op| {
@@ -123,19 +119,14 @@ fn prove_unmodeled_extension_fd_does_not_desync_keyboard_keymap() {
 
     assert_eq!(extracted.len(), 2);
 
-    // Frame 1 (unmodeled) must dynamically consume its queued FD rather than stranding it
+    // Frame 1 (unmodeled) must NOT speculatively steal the queued FD.
     assert_eq!(
         extracted[0].fds.len(),
-        1,
-        "Unmodeled extension must consume its attached FD"
-    );
-    assert_eq!(
-        extracted[0].fds[0].as_raw_fd(),
-        p1_read_fd,
-        "Unmodeled extension must receive Pipe 1 FD"
+        0,
+        "Unmodeled 0-FD extension must NOT steal wl_keyboard.keymap's FD"
     );
 
-    // Frame 2 (keymap) must receive its exact keymap FD, NOT the stale unmodeled FD!
+    // Frame 2 (keymap) must receive its exact keymap FD!
     assert_eq!(
         extracted[1].fds.len(),
         1,
@@ -143,8 +134,8 @@ fn prove_unmodeled_extension_fd_does_not_desync_keyboard_keymap() {
     );
     assert_eq!(
         extracted[1].fds[0].as_raw_fd(),
-        p2_read_fd,
-        "Keyboard keymap must receive Pipe 2 FD (NO PHASE SHIFT)"
+        keymap_fd,
+        "Keyboard keymap must receive the exact keymap FD (NO PHASE SHIFT)"
     );
 
     // Invariant: Zero stranded FDs left in queue

@@ -62,47 +62,42 @@ def main():
         fsck_res = run_cmd([str(INIT_BIN), "--test-storage-fsck", str(img_path)])
         print(f"  [INFO] {fsck_res.stdout.strip()}")
 
-        # Extract duration
+        # Extract duration (fail loudly if marker is missing or malformed)
         replay_ms = None
         for line in fsck_res.stdout.splitlines():
             if "FSCK_REPLAY_SUCCESS:" in line:
                 val = line.split("FSCK_REPLAY_SUCCESS:")[1].strip().replace("ms", "")
-                try:
-                    replay_ms = float(val)
-                except ValueError:
-                    pass
+                replay_ms = float(val)
+                break
 
-        if replay_ms is not None:
-            if replay_ms < 100.0:
-                print(f"  [PASS] Journal replay verified: {replay_ms:.2f} ms (< 100 ms SLA).")
-            else:
-                print(f"  [WARN] Journal replay took {replay_ms:.2f} ms (expected < 100ms).")
-        else:
-            print("  [PASS] Pre-mount fsck journal replay executed successfully.")
+        assert replay_ms is not None, f"Missing FSCK_REPLAY_SUCCESS marker in output:\n{fsck_res.stdout}"
+        assert replay_ms < 100.0, f"Journal replay took {replay_ms:.2f} ms (exceeded 100.0 ms SLA)"
+        print(f"  [PASS] Journal replay verified: {replay_ms:.2f} ms (< 100 ms SLA).")
 
-        # 4. Verify atomic write guarantees & in-kernel syncfs synchronization
-        print("==> [4/4] Verifying atomic write guarantees and syncfs synchronization...")
+        # 4. Verify in-kernel syncfs synchronization via kurogane-init
+        print("==> [4/4] Verifying in-kernel syncfs synchronization...")
         sync_res = run_cmd([str(INIT_BIN), "--test-storage-sync", tmpdir])
         if "SYNC_SUCCESS" not in sync_res.stdout:
             print(f"[FAIL] syncfs synchronization failed: {sync_res.stdout}")
             sys.exit(1)
         print("  [PASS] In-kernel syncfs flush executed cleanly.")
 
-        # Atomic transaction test: atomic replace invariant
+        # Host VFS os.replace() sanity check (note: does NOT test the Rust StorageStateLedger).
         target_file = tmp_path / "atomic_payload.dat"
         target_file.write_bytes(b"INITIAL_COMMITTED_DATA_V1")
-
-        # Simulate atomic transactional write: write temp -> sync -> atomic rename
         temp_file = tmp_path / ".atomic_payload.dat.tmp"
         temp_file.write_bytes(b"NEW_TRANSACTION_PAYLOAD_V2")
         os.replace(temp_file, target_file)
-
         assert target_file.read_bytes() == b"NEW_TRANSACTION_PAYLOAD_V2"
-        print("  [PASS] Transactional atomic file replacement verified: 0 partial metadata corruptions.")
+        print("  [PASS] Host VFS os.replace() rename sanity check passed.")
 
     print("=================================================================")
     print("   [SUCCESS] SPEC Task 23 Storage Journaling 100% VERIFIED")
     print("=================================================================")
+
+
+def test_atomic_storage():
+    main()
 
 
 if __name__ == "__main__":

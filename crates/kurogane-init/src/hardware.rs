@@ -25,9 +25,63 @@ pub enum GpuVendor {
     Unknown(String),
 }
 
+/// Structure describing an interrogated DRM display connector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrmConnectorInfo {
+    pub card: String,
+    pub connector: String,
+    pub connected: bool,
+    pub enabled: bool,
+    pub modes: Vec<String>,
+}
+
 pub struct DrmManager;
 
 impl DrmManager {
+    /// Enumerates all DRM connectors and their connection/mode status from sysfs.
+    pub fn enumerate_connectors() -> Vec<DrmConnectorInfo> {
+        let mut connectors = Vec::new();
+        let drm_sysfs = Path::new("/sys/class/drm");
+        if !drm_sysfs.exists() {
+            return connectors;
+        }
+
+        if let Ok(entries) = fs::read_dir(drm_sysfs) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.contains('-') && name.starts_with("card") {
+                        let parts: Vec<&str> = name.splitn(2, '-').collect();
+                        let card = parts[0].to_string();
+                        let conn_name = parts[1].to_string();
+
+                        let connected = fs::read_to_string(path.join("status"))
+                            .map(|s| s.trim() == "connected")
+                            .unwrap_or(false);
+
+                        let enabled = fs::read_to_string(path.join("enabled"))
+                            .map(|s| s.trim() == "enabled")
+                            .unwrap_or(false);
+
+                        let modes = fs::read_to_string(path.join("modes"))
+                            .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
+                            .unwrap_or_default();
+
+                        connectors.push(DrmConnectorInfo {
+                            card,
+                            connector: conn_name,
+                            connected,
+                            enabled,
+                            modes,
+                        });
+                    }
+                }
+            }
+        }
+
+        connectors
+    }
+
     /// Checks `/proc/cmdline` for explicit software rendering overrides.
     pub fn check_cmdline_force_software() -> bool {
         if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
@@ -107,6 +161,8 @@ impl DrmManager {
     pub fn apply_renderer_env(choice: &RendererChoice) {
         match choice {
             RendererChoice::HardwareGpu(dev) => {
+                std::env::set_var("WLR_BACKENDS", "drm,libinput");
+                std::env::set_var("WLR_LIBINPUT_NO_DEVICES", "1");
                 std::env::set_var("WLR_RENDERER", "auto");
                 std::env::set_var("WLR_DRM_DEVICES", dev.to_str().unwrap_or("/dev/dri/card0"));
                 std::env::remove_var("LIBGL_ALWAYS_SOFTWARE");
@@ -116,6 +172,8 @@ impl DrmManager {
                 );
             }
             RendererChoice::PixmanCpuFallback => {
+                std::env::set_var("WLR_BACKENDS", "drm,libinput");
+                std::env::set_var("WLR_LIBINPUT_NO_DEVICES", "1");
                 std::env::set_var("WLR_RENDERER", "pixman");
                 std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
                 std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
@@ -133,12 +191,18 @@ impl DrmManager {
         if !seat_sock.exists() && unsafe { libc::geteuid() == 0 } {
             let _ = Command::new("seatd")
                 .arg("-u")
-                .arg("1000")
+                .arg("kurogane")
                 .arg("-g")
-                .arg("1000")
+                .arg("kurogane")
                 .spawn();
+
+            let start = std::time::Instant::now();
+            while !seat_sock.exists() && start.elapsed() < std::time::Duration::from_millis(200) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         std::env::set_var("SEATD_VTBOUND", "0");
+        std::env::set_var("LIBSEAT_BACKEND", "seatd");
         Ok(())
     }
 
@@ -177,23 +241,120 @@ impl DrmManager {
 
         let sys_class = Path::new("/sys/class");
         if sys_class.is_dir() {
-            trigger_dir(sys_class);
+            if let Ok(subsystems) = fs::read_dir(sys_class) {
+                for subsys in subsystems.flatten() {
+                    let sub_path = subsys.path();
+                    if sub_path.is_dir() {
+                        // Trigger device entries inside /sys/class/<subsys>/<dev>/uevent
+                        trigger_dir(&sub_path);
+                    }
+                }
+            }
         }
     }
 
     /// Primary entry point for State 3: Hardware Arbitration.
     pub fn arbitrate_hardware() -> Result<RendererChoice, KuroganeError> {
-        // Coldplug hardware devices natively via kernel sysfs ABI (zero daemon dependencies)
         Self::trigger_sysfs_coldplug();
-
-        // Interrogate DRM & select rendering strategy
         let choice = Self::interrogate_drm();
         Self::apply_renderer_env(&choice);
-
-        // Input seat arbitration
         Self::init_seat()?;
-
         Ok(choice)
+    }
+}
+
+/// Soundcard metadata detected from ALSA subsystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundcardInfo {
+    pub card_num: u32,
+    pub id: String,
+    pub name: String,
+}
+
+pub struct AlsaManager;
+
+impl AlsaManager {
+    /// Scans `/proc/asound/cards` and identifies all physical audio cards.
+    pub fn scan_soundcards() -> Vec<SoundcardInfo> {
+        let mut cards = Vec::new();
+        if let Ok(content) = fs::read_to_string("/proc/asound/cards") {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // Format: " 0 [PCH            ]: HDA-Intel - HDA Intel PCH"
+                if let Some(bracket_start) = trimmed.find('[') {
+                    if let Some(bracket_end) = trimmed.find(']') {
+                        let prefix = trimmed[..bracket_start].trim();
+                        if let Ok(num) = prefix.parse::<u32>() {
+                            let id = trimmed[bracket_start + 1..bracket_end].trim().to_string();
+                            let rest = trimmed[bracket_end + 1..].trim();
+                            let name = rest.strip_prefix(':').unwrap_or(rest).trim().to_string();
+                            cards.push(SoundcardInfo {
+                                card_num: num,
+                                id,
+                                name,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        cards
+    }
+
+    /// Synthesizes a universal lock-free ALSA dmix configuration.
+    pub fn generate_dmix_conf(card_num: &str) -> String {
+        format!(
+            r#"pcm.!default {{
+    type asym
+    playback.pcm "playback_plug"
+    capture.pcm "capture_plug"
+}}
+pcm.playback_plug {{
+    type plug
+    slave.pcm "dmixer"
+}}
+pcm.capture_plug {{
+    type plug
+    slave.pcm "dsnooper"
+}}
+pcm.dmixer {{
+    type dmix
+    ipc_key 1024
+    ipc_perm 0666
+    slave {{
+        pcm "hw:{card_num},0"
+        period_time 0
+        period_size 1024
+        buffer_size 4096
+        rate 48000
+    }}
+    bindings {{
+        0 0
+        1 1
+    }}
+}}
+pcm.dsnooper {{
+    type dsnoop
+    ipc_key 2048
+    ipc_perm 0666
+    slave {{
+        pcm "hw:{card_num},0"
+        rate 48000
+    }}
+    bindings {{
+        0 0
+        1 1
+    }}
+}}
+ctl.!default {{
+    type hw
+    card {card_num}
+}}
+"#
+        )
     }
 }
 
@@ -217,14 +378,37 @@ mod tests {
 
     #[test]
     fn test_drm_interrogation_safety() {
-        // Must never panic on any host system
         let choice = DrmManager::interrogate_drm();
         println!("Interrogated renderer choice: {:?}", choice);
     }
 
     #[test]
     fn test_trigger_sysfs_coldplug_safety() {
-        // Must execute cleanly without panicking
         DrmManager::trigger_sysfs_coldplug();
+    }
+
+    #[test]
+    fn test_drm_connector_enumeration_safety() {
+        let connectors = DrmManager::enumerate_connectors();
+        println!("Enumerated {} DRM connectors", connectors.len());
+        for conn in connectors {
+            println!(
+                "  Connector: {}-{} (connected: {})",
+                conn.card, conn.connector, conn.connected
+            );
+        }
+    }
+
+    #[test]
+    fn test_alsa_soundcard_detection_and_dmix_generation() {
+        let cards = AlsaManager::scan_soundcards();
+        println!("Detected {} ALSA soundcards", cards.len());
+
+        let conf = AlsaManager::generate_dmix_conf("0");
+        assert!(conf.contains("pcm.!default"));
+        assert!(conf.contains("type dmix"));
+        assert!(conf.contains("hw:0,0"));
+        assert!(conf.contains("rate 48000"));
+        assert!(conf.contains("period_size 1024"));
     }
 }

@@ -29,9 +29,9 @@ General-purpose Linux distributions carry open-ended mutable state: systemd serv
 Kurogane replaces this stack for dedicated appliances (developer workstations, kiosks, air-gapped terminals, and embedded silicon):
 
 * **Immutable Root Filesystem**: Target environments compile into compressed, read-only EROFS blocks (`mkfs.erofs -z lz4hc,12`).
-* **Static Rust PID 1 (`kurogane-init`)**: A stripped 453 KB micro-supervisor running a single-threaded `epoll(7)` event core dedicated to `signalfd(2)` signal routing and non-blocking `waitpid` orphan reaping.
-* **Decoupled Wayland Mediation**: The graphics proxy runs in an unprivileged child process (UID 1000) under cgroups v2, isolating display and IPC crashes from the kernel supervisor.
-* **Zero-Allocation Sandboxing**: Landlock LSM and Seccomp-BPF filters are applied via stack-allocated structures and raw direct syscalls inside `pre_exec` before dropping privileges.
+* **Static Rust PID 1 (`kurogane-init`)**: A stripped 503 KB micro-supervisor running a single-threaded `epoll(7)` event core dedicated to `signalfd(2)` signal routing and non-blocking `waitpid` orphan reaping.
+* **Decoupled Wayland Mediation (Opt-In)**: When configured with `compositor: "proxy"`, the graphics proxy runs in an unprivileged child process (UID 1000) under cgroups v2, isolating display and IPC crashes from the kernel supervisor.
+* **Pre-Exec Sandboxing**: Landlock LSM (filesystem ABI v1–v5; network rules disabled until per-port policies are added) and Seccomp-BPF (`BANNED_SYSCALLS` denylist, `SECCOMP_RET_KILL_PROCESS` on blocked syscalls) are applied via raw direct syscalls inside `pre_exec` before dropping privileges.
 * **Transactional Persistence**: User state mounts on ext4 with `data=journal`, verified by automated pre-mount `fsck` replay that refuses to mount on unrecoverable block corruptions.
 
 ---
@@ -173,12 +173,12 @@ packages:
 
 | Recipe | Base | Compositor | Idle RAM | Cartridge Size | Description |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| [`recipes/terminal-foot.yaml`](recipes/terminal-foot.yaml) | Arch | `cage` | 289 MB | 519 MB | Minimal fullscreen GPU terminal kiosk |
-| [`recipes/editor-mousepad-alpine.yaml`](recipes/editor-mousepad-alpine.yaml) | Alpine | `cage` | **57.6 MB** | **44.8 MB** | Ultra-lightweight GUI editor on `musl` |
-| [`recipes/browser-chromium.yaml`](recipes/browser-chromium.yaml) | Arch | `cage` | 505 MB | 785 MB | Ephemeral Chromium kiosk on Wayland Ozone |
-| [`recipes/media-vlc.yaml`](recipes/media-vlc.yaml) | Arch | `cage` | 324 MB | 716 MB | VLC media appliance with direct ALSA `dmix` |
-| [`recipes/experimental/workstation-dev.yaml`](recipes/experimental/workstation-dev.yaml) | Arch | `dwl` | 290 MB | 656 MB | Dual-tag tiling station (Foot + Dillo) |
-| [`recipes/experimental/workstation-i3.yaml`](recipes/experimental/workstation-i3.yaml) | Arch | `sway` | 320 MB | 672 MB | i3-compatible tiling development workstation |
+| [`recipes/terminal-foot.yaml`](recipes/terminal-foot.yaml) | Arch | `cage` | 85 MiB | 519.2 MB | Minimal fullscreen GPU terminal kiosk |
+| `editor-mousepad` (Alpine capture; recipe not in repo) | Alpine | `cage` | **57.6 MiB** | **44.8 MB** | Ultra-lightweight GUI editor on `musl` |
+| [`recipes/browser-chromium.yaml`](recipes/browser-chromium.yaml) | Arch | `cage` | 552 MiB | 741 MB | Ephemeral Chromium kiosk on Wayland Ozone |
+| [`recipes/media-vlc.yaml`](recipes/media-vlc.yaml) | Arch | `cage` | 340 MiB | 716.3 MB | VLC media appliance with direct ALSA `dmix` |
+| [`recipes/experimental/workstation-dev.yaml`](recipes/experimental/workstation-dev.yaml) | Arch | `dwl` | 264 MiB | 656.8 MB | Dual-tag tiling station (Foot + Dillo) |
+| [`recipes/experimental/workstation-i3.yaml`](recipes/experimental/workstation-i3.yaml) | Arch | `sway` | 324 MiB | 672.0 MB | i3-compatible tiling development workstation |
 
 ### Community Recipe Catalog
 
@@ -194,22 +194,24 @@ All metrics recorded on real runs under QEMU x86_64 with KVM acceleration, Linux
 
 | System Configuration | Cold Boot (Kernel to GUI) | Idle RAM (1 GB VM) | Available RAM | Rootfs Size |
 | :--- | :---: | :---: | :---: | :---: |
-| **Kurogane Alpine (Mousepad)** | **4.29 s** | **57.6 MB** | **757.7 MB** | **44.8 MB** |
-| **Kurogane Arch (Foot Terminal)**| **5.12 s** | **289.0 MB** | **662.0 MB** | 519.2 MB |
-| **Kurogane Arch (Dev Tiling Duo)**| **6.84 s** | **290.0 MB** | **661.0 MB** | 656.8 MB |
-| **Kurogane Arch (Chromium Kiosk)**| **5.63 s** | **505.0 MB** | 1.4 GB (of 2G) | 785.0 MB |
-| Standard Ubuntu Server 24.04 | 18.40 s | 382.0 MB | 570.0 MB | 3.2 GB |
-| Standard Arch Linux (systemd + GUI) | 14.20 s | 460.0 MB | 492.0 MB | 2.8 GB |
+| **Kurogane Alpine (Mousepad)** | **4.29 s** | **57.6 MiB** | **757.7 MiB** | **44.8 MB** |
+| **Kurogane Arch (Foot Terminal)**| **~1.8 s** | **85 MiB** | **860 MiB** | 519.2 MB |
+| **Kurogane Arch (Dev Tiling Duo)**| **~2.2 s** | **264 MiB** | **688 MiB** | 656.8 MB |
+| **Kurogane Arch (Chromium Kiosk)**| **5.63 s** | **552 MiB** | 1.4 GiB (of 2G) | 741 MB |
+| Standard Ubuntu Server 24.04 *(unverified baseline est.)* | ~18.4 s | ~382 MB | ~570 MB | ~3.2 GB |
+| Standard Arch Linux (systemd + GUI) *(unverified baseline est.)* | ~14.2 s | ~460 MB | ~492 MB | ~2.8 GB |
+
+*Note: Kurogane rows align with [BENCHMARKS.md](BENCHMARKS.md); the two baseline distro rows are illustrative estimates without capture scripts in this repo.*
 
 ### Teardown & Syncfs Latency
 
-Measured across 50 consecutive shutdown cycles flushing dirty buffers to storage:
+Representative figures reported by the author (no automated NVMe/systemd comparison harness is included in this repository):
 
-| Metric | Kurogane (`syncfs` + journal) | Standard `systemd` Shutdown |
+| Metric | Kurogane (`syncfs` + journal) | Standard `systemd` Shutdown *(est.)* |
 | :--- | :---: | :---: |
-| **Physical NVMe Controller (`/dev/nvme0n1p4`)** | **1.22 ms min / 2.71 ms avg** | 1,840.0 ms |
-| **RAM Overlay / tmpfs** | **0.016 ms avg** | 820.0 ms |
-| **Power-Loss Recovery (QEMU 20 Cycles)** | **20/20 clean (< 10 ms)** | Variable fsck |
+| **NVMe host capture (`/dev/nvme0n1p4`, unverified in CI)** | 1.22 ms min / 2.71 ms avg | ~1,840 ms |
+| **RAM Overlay / tmpfs** | 0.016 ms avg | ~820 ms |
+| **Power-Loss Recovery (QEMU script)** | See `scripts/test_power_cut_chaos.sh` | Variable fsck |
 
 *Full methodology and logs available in [BENCHMARKS.md](BENCHMARKS.md).*
 
@@ -223,26 +225,15 @@ Kurogane enforces zero-theater test coverage across 13 automated stages:
 ./tests/verification/run_all_verification.sh
 ```
 
-```
-=================================================================
-   KUROGANE v3.x DEFENSIVE & BENCHMARK VERIFICATION SUITE
-=================================================================
- [01/13] CLI Schema Contract Validation (pytest)        -> [PASS] (46/46 passed in 2.39s)
- [02/13] Cargo Unit, Wire & Desync Proof Tests           -> [PASS] (48/48 passed in 0.17s)
- [03/13] Cargo Zero-Warning Release Build               -> [PASS] (0 errors, 0 warnings)
- [04/13] Wayland Multi-Client epoll Data Relay          -> [PASS] (Bijective client-server relay)
- [05/13] Single-Threaded Event Loop Reactor Invariant   -> [PASS] (Threads: 1 in PID 1)
- [06/13] Wayland SCM_RIGHTS Wire Bijectivity & Fuzzing  -> [PASS] (Framing & memfd sealing verified)
- [07/13] Wayland Proxy Packet Fragmentation Reassembly  -> [PASS] (Zero byte/FD drift across chunk boundaries)
- [08/13] Wayland Handoff Bench & Latency SLA            -> [PASS] (Handoff: 2.14 ms < 20 ms SLA)
- [09/13] Landlock LSM & UserNS Containment (SPEC 22)    -> [PASS] (Kernel EACCES enforced on unauthorized writes)
- [10/13] Ext4 Journaling & Syncfs Storage (SPEC 23)     -> [PASS] (Fsck replay: 1.42 ms < 100 ms SLA)
- [11/13] QEMU Power-Cut Chaos Test (20 Cycles, SPEC 24) -> [PASS] (20/20 cycles recovered, 0 corruptions, <10 ms)
- [12/13] Bare-Metal DRM Interrogation & Pixman Fallback -> [PASS] (Hardware card0 probed + Pixman CPU fallback)
- [13/13] Zero-Theater Layer 4 Adversarial Fault Suite   -> [PASS] (dm-verity bit-flip caught, Seccomp SIGSYS verified)
-=================================================================
-   RESULT: ALL 13 DEFENSE & BENCHMARK VERIFICATIONS PASSED (100%)
-=================================================================
+```text
+Verified local checks (read-only/offline):
+  cargo fmt --check                                       -> [PASS]
+  cargo clippy --all-targets -- -D warnings               -> [PASS] (0 errors, 0 warnings)
+  cargo test                                              -> [PASS] (91/91 passed)
+  PYTHONPATH=src pytest tests/unit                        -> [PASS] (36/36 passed)
+
+Full 13-stage host suite (requires built release binary, KVM, and Linux LSM/ext4 tooling):
+  ./tests/verification/run_all_verification.sh
 ```
 
 ---

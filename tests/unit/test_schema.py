@@ -11,14 +11,18 @@ import sys
 # Ensure src is in sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../src")))
 
+from pathlib import Path
+
 from kurogane.schema import validate_manifest, ValidationError
 from kurogane.yaml import load as yaml_load
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 def test_all_production_recipes_validate():
     """Verify all real production recipes in recipes/ validate cleanly with 0 errors."""
-    recipe_files = glob.glob("recipes/*.yaml")
-    assert len(recipe_files) > 0, "No recipes found in recipes/"
+    recipe_files = sorted(glob.glob(str(REPO_ROOT / "recipes" / "*.yaml")))
+    assert len(recipe_files) > 0, f"No recipes found in {REPO_ROOT / 'recipes'}"
     for recipe_path in recipe_files:
         data = yaml_load(recipe_path)
         validated = validate_manifest(data)

@@ -99,9 +99,12 @@ def run_handoff_benchmark():
             assert len(received) == buffer_size, f"Buffer size mismatch: expected {buffer_size}, got {len(received)}"
             latencies_ns.append(elapsed_ns)
 
+        sorted_lat = sorted(latencies_ns)
         avg_latency_us = sum(latencies_ns) / len(latencies_ns) / 1000.0
-        min_latency_us = min(latencies_ns) / 1000.0
-        max_latency_us = max(latencies_ns) / 1000.0
+        min_latency_us = sorted_lat[0] / 1000.0
+        p95_latency_us = sorted_lat[int(len(sorted_lat) * 0.95)] / 1000.0
+        p99_latency_us = sorted_lat[int(len(sorted_lat) * 0.99)] / 1000.0
+        max_latency_us = sorted_lat[-1] / 1000.0
 
         client.close()
         comp_conn.close()
@@ -111,21 +114,22 @@ def run_handoff_benchmark():
 
         print(f"Iterations:        {iterations} transfers (16 KB each)")
         print(f"Min Latency:       {min_latency_us:.2f} µs")
-        print(f"Max Latency:       {max_latency_us:.2f} µs")
         print(f"Average Latency:   {avg_latency_us:.2f} µs")
+        print(f"p95 Latency:       {p95_latency_us:.2f} µs")
+        print(f"p99 Latency:       {p99_latency_us:.2f} µs")
+        print(f"Max Latency:       {max_latency_us:.2f} µs")
         print("=" * 65)
 
-        threshold_us = 15.0
+        threshold_us = float(os.environ.get("KUROGANE_HANDOFF_SLA_US", "15.0"))
         if avg_latency_us < threshold_us:
-            print(f"[PASS] Zero-Copy Handoff Benchmark verified! Average latency ({avg_latency_us:.2f} µs) < {threshold_us} µs.")
+            print(f"[PASS] Wayland Handoff Benchmark verified! Avg ({avg_latency_us:.2f} µs) < {threshold_us:.1f} µs SLA.")
             return 0
-        else:
-            print(f"[WARN] Average latency ({avg_latency_us:.2f} µs) slightly above target ({threshold_us} µs).")
-            # In testing hypervisors/containers, higher scheduler variance may occur; passing if under 50us
-            if avg_latency_us < 50.0:
-                print(f"[PASS] Acceptable under test harness load (< 50 µs).")
-                return 0
-            return 1
+        print(f"[FAIL] Wayland Handoff Benchmark exceeded SLA! Avg ({avg_latency_us:.2f} µs) >= {threshold_us:.1f} µs (p99={p99_latency_us:.2f} µs, max={max_latency_us:.2f} µs).")
+        return 1
+
+def test_wayland_handoff_benchmark():
+    assert run_handoff_benchmark() == 0
 
 if __name__ == "__main__":
     sys.exit(run_handoff_benchmark())
+

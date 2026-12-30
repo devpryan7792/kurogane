@@ -11,19 +11,30 @@ runtime:
     - vlc-gui-qt
     - qt5-wayland
     - vlc-plugin-alsa
+    - vlc-plugin-ffmpeg
+    - vlc-plugins-base
+    - vlc-plugins-video-output
     - cage
     - seatd
+    - xorg-xwayland
+    - adwaita-cursors
   environment:
     XDG_CURRENT_DESKTOP: Wayland
-    QT_QPA_PLATFORM: wayland
+    HOME: /data
+    XCURSOR_THEME: Adwaita
+    XCURSOR_SIZE: "24"
 
 display:
   compositor: cage
   mode: desktop
   entrypoint: /usr/bin/vlc
   args:
+    - "-I"
+    - "qt"
     - "--no-qt-privacy-ask"
-    - "--aout=alsa"
+    - "--mouse-hide-timeout=0"
+    - "/data/test_video.mp4"
+    - "--loop"
 
 storage:
   mode: persistent

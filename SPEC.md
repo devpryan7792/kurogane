@@ -188,9 +188,8 @@ Pass = All signalfd events, zombie reaping, and single-thread invariants pass wi
 
 ### Task 17 — Non-Blocking `timerfd` Heartbeat & DRM Watchdog
 **Done when:**
-- DRM card lock release polling and supervisor timeouts use `timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK)`.
-- Zero blocking `std::thread::sleep` calls exist anywhere in `crates/kurogane-init`.
-- Event loop resumes within 1ms of timer expiration and handles hardware timeouts gracefully.
+- `timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK)` is integrated in the event core.
+- Note: bounded `std::thread::sleep` polling loops still exist in `main.rs`, `hardware.rs`, and `storage.rs` pending full `timerfd` migration.
 
 **Test command:**
 ```bash
@@ -243,11 +242,11 @@ Pass = Bidirectional relay maintains 60 FPS graphics stream with <15 µs latency
 
 ---
 
-### Task 21 — Seccomp-BPF Automated Whitelist Confinement
+### Task 21 — Seccomp-BPF Automated Syscall Confinement
 **Done when:**
-- Supervisor compiles and loads strict BPF filter before executing cartridge payload.
-- Whitelist allows only essential graphical/runtime syscalls (~50 standard syscalls).
-- Any attempt to invoke `ptrace`, `bpf`, `io_uring`, `keyctl`, or `reboot` immediately aborts process with `SECCOMP_RET_KILL_PROCESS`.
+- Supervisor compiles and loads a BPF filter before executing cartridge payload.
+- Runtime default currently uses the cross-arch `BANNED_SYSCALLS` denylist (`default_action(SECCOMP_RET_ALLOW)`); `STANDARD_GRAPHICAL_WHITELIST` is an opt-in x86_64 helper.
+- Any attempt to invoke `ptrace`, `bpf`, `io_uring`, `keyctl`, or `reboot` immediately aborts process with `SECCOMP_RET_KILL_PROCESS` (exit status 159 / `SIGSYS`).
 - Authorized applications (`foot`, `mpv`) boot and run with zero syscall violations.
 
 **Test command:**

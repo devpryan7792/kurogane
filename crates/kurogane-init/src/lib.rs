@@ -1,10 +1,12 @@
 pub mod event_loop;
 pub mod hardware;
+pub mod input;
 pub mod sandbox;
 pub mod seccomp;
 pub mod signals;
 pub mod storage;
 pub mod timer;
+pub mod tracing;
 pub mod wayland_engine;
 pub mod wayland_proxy;
 pub mod wayland_wire;
@@ -22,6 +24,7 @@ pub enum KuroganeError {
     WireFramingError(&'static str),
     SandboxError(&'static str),
     StorageError(String),
+    FlightRecorderError(&'static str),
 }
 
 impl PartialEq for KuroganeError {
@@ -39,6 +42,7 @@ impl PartialEq for KuroganeError {
             (Self::WireFramingError(s1), Self::WireFramingError(s2)) => s1 == s2,
             (Self::SandboxError(s1), Self::SandboxError(s2)) => s1 == s2,
             (Self::StorageError(s1), Self::StorageError(s2)) => s1 == s2,
+            (Self::FlightRecorderError(s1), Self::FlightRecorderError(s2)) => s1 == s2,
             _ => false,
         }
     }
@@ -145,6 +149,7 @@ pub struct SupervisorConfig {
     pub mode: String,
     pub quota: String,
     pub acceleration: String,
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for SupervisorConfig {
@@ -156,6 +161,7 @@ impl Default for SupervisorConfig {
             mode: "kiosk".to_string(),
             quota: "256M".to_string(),
             acceleration: "auto".to_string(),
+            env: Vec::new(),
         }
     }
 }
@@ -186,6 +192,24 @@ impl SupervisorConfig {
             Vec::new()
         };
 
+        let env = if let Ok(content) = std::fs::read_to_string(dir.join("env")) {
+            content
+                .lines()
+                .filter_map(|l| {
+                    let trimmed = l.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        None
+                    } else if let Some((k, v)) = trimmed.split_once('=') {
+                        Some((k.trim().to_string(), v.trim().to_string()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Self {
             entrypoint,
             compositor,
@@ -193,6 +217,7 @@ impl SupervisorConfig {
             mode,
             quota,
             acceleration,
+            env,
         }
     }
 }
@@ -207,6 +232,7 @@ mod tests {
         let default_cfg = SupervisorConfig::default();
         assert_eq!(default_cfg.entrypoint, "/usr/bin/foot");
         assert_eq!(default_cfg.compositor, "/usr/bin/cage");
+        assert!(default_cfg.env.is_empty());
 
         let temp_dir = std::env::temp_dir().join("kurogane_test_cfg");
         let _ = fs::remove_dir_all(&temp_dir);
@@ -215,11 +241,19 @@ mod tests {
         fs::write(temp_dir.join("entrypoint"), "/usr/bin/chromium\n").unwrap();
         fs::write(temp_dir.join("compositor"), "/usr/bin/sway\n").unwrap();
         fs::write(temp_dir.join("args"), "--no-sandbox\n--kiosk\n").unwrap();
+        fs::write(temp_dir.join("env"), "QT_QPA_PLATFORM=wayland\nFOO=bar\n").unwrap();
 
         let parsed = SupervisorConfig::load_from_dir(&temp_dir);
         assert_eq!(parsed.entrypoint, "/usr/bin/chromium");
         assert_eq!(parsed.compositor, "/usr/bin/sway");
         assert_eq!(parsed.args, vec!["--no-sandbox", "--kiosk"]);
+        assert_eq!(
+            parsed.env,
+            vec![
+                ("QT_QPA_PLATFORM".to_string(), "wayland".to_string()),
+                ("FOO".to_string(), "bar".to_string()),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -63,8 +63,11 @@ SUCCESS_COUNT=0
 for ((i=1; i<=ITERATIONS; i++)); do
     echo -n "==> [Cycle ${i}/${ITERATIONS}] Firing high-frequency guest writes & sudden power cut... "
 
-    # Launch QEMU executing sustained rapid writes to /dev/vda
-    # Guest mounts with data=journal and loops creating random files
+    QEMU_LOG="/tmp/kurogane_chaos_qemu_$$_${i}.log"
+    rm -f "${QEMU_LOG}"
+
+    # Launch QEMU executing sustained rapid writes to /dev/vda with -serial stdio
+    # so the guest script actually reaches ttyS0 and logs CHAOS_WRITE_OK.
     qemu-system-x86_64 \
         ${KVM_FLAGS} \
         -kernel "${KERNEL}" \
@@ -72,24 +75,46 @@ for ((i=1; i<=ITERATIONS; i++)); do
         -drive file="${TEST_IMG}",format=raw,if=virtio \
         -append "console=ttyS0 quiet rdinit=/bin/sh" \
         -display none \
-        -m 1024M >/dev/null 2>&1 << 'GUEST_PAYLOAD' &
+        -serial stdio \
+        -m 1024M >"${QEMU_LOG}" 2>&1 << 'GUEST_PAYLOAD' &
 mount -t devtmpfs dev /dev 2>/dev/null
 mkdir -p /mnt
-mount -t ext4 -o data=journal /dev/vda /mnt 2>/dev/null
+mount -t ext4 -o data=journal /dev/vda /mnt 2>/dev/null || exit 1
 SEQ=0
 while true; do
     echo "PAYLOAD_CHAOS_${SEQ}_$(date +%s%N)" > "/mnt/file_${SEQ}.dat"
     sync
+    echo "CHAOS_WRITE_OK:${SEQ}"
     SEQ=$((SEQ + 1))
 done
 GUEST_PAYLOAD
 
     QEMU_PID=$!
 
-    # Let the guest write for ~0.8 - 1.2s then fire abrupt POWER CUT (kill -9)
-    sleep 0.8
+    # Wait up to 10s for at least one confirmed guest write before cutting power.
+    WROTE_OK=0
+    for ((w=0; w<100; w++)); do
+        if grep -q "CHAOS_WRITE_OK:" "${QEMU_LOG}" 2>/dev/null; then
+            WROTE_OK=1
+            break
+        fi
+        if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+
+    # Abrupt POWER CUT (kill -9)
     kill -9 "${QEMU_PID}" >/dev/null 2>&1 || true
     wait "${QEMU_PID}" 2>/dev/null || true
+
+    if [[ "${WROTE_OK}" -ne 1 ]]; then
+        echo "[FAIL] Guest never confirmed a write to /dev/vda (log: ${QEMU_LOG})" >&2
+        tail -n 20 "${QEMU_LOG}" >&2 || true
+        rm -f "${QEMU_LOG}"
+        exit 1
+    fi
+    rm -f "${QEMU_LOG}"
 
     # Immediately replay journal and check filesystem integrity via kurogane-init
     FSCK_OUT=$("${INIT_BIN}" --test-storage-fsck "${TEST_IMG}" 2>&1)
@@ -105,10 +130,15 @@ GUEST_PAYLOAD
         exit 1
     fi
 
-    # Extract replay duration in ms
-    REPLAY_MS=2.0
-    if echo "${FSCK_OUT}" | grep -q "FSCK_REPLAY_SUCCESS:"; then
-        REPLAY_MS=$(echo "${FSCK_OUT}" | grep "FSCK_REPLAY_SUCCESS:" | awk '{print $2}' | sed 's/ms//')
+    # Extract replay duration in ms (fail loudly if marker missing or SLA exceeded)
+    if ! echo "${FSCK_OUT}" | grep -q "FSCK_REPLAY_SUCCESS:"; then
+        echo "[FAIL] Missing FSCK_REPLAY_SUCCESS marker in output: ${FSCK_OUT}" >&2
+        exit 1
+    fi
+    REPLAY_MS=$(echo "${FSCK_OUT}" | grep "FSCK_REPLAY_SUCCESS:" | awk '{print $2}' | sed 's/ms//')
+    if ! awk -v ms="${REPLAY_MS}" 'BEGIN { exit (ms < 100.0 ? 0 : 1) }'; then
+        echo "[FAIL] Journal replay ${REPLAY_MS}ms exceeded 100ms SLA" >&2
+        exit 1
     fi
 
     echo "[PASS] Replayed in ${REPLAY_MS}ms (Integrity 100%)"

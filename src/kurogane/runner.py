@@ -55,6 +55,9 @@ def ensure_cartdata_image(path: str = "build/cartdata.img", size_mb: int = 256) 
         subprocess.run(["truncate", "-s", f"{size_mb}M", path], check=True)
         # Format ext4 with label CARTDATA
         subprocess.run(["mkfs.ext4", "-F", "-L", "CARTDATA", path], check=True, stdout=subprocess.DEVNULL)
+        if os.path.exists("/tmp/test_video.mp4"):
+            subprocess.run(["debugfs", "-w", "-R", "write /tmp/test_video.mp4 test_video.mp4", path], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["e2fsck", "-f", "-y", path], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return path
 
 
@@ -165,17 +168,23 @@ def run_appliance(
         qemu_cmd.extend(["-device", "virtio-vga", "-display", "none", "-serial", "stdio"])
     else:
         if use_virgl:
-            qemu_cmd.extend(["-device", "virtio-vga-gl", "-display", "gtk,gl=on,zoom-to-fit=on"])
+            qemu_cmd.extend(["-device", "virtio-vga-gl", "-display", "gtk,gl=on,zoom-to-fit=on,show-cursor=on"])
         else:
-            qemu_cmd.extend(["-device", "virtio-vga", "-display", "gtk,zoom-to-fit=on"])
+            qemu_cmd.extend(["-device", "virtio-vga", "-display", "gtk,zoom-to-fit=on,show-cursor=on"])
 
         if verbose:
             qemu_cmd.extend(["-serial", "stdio"])
         else:
             qemu_cmd.extend(["-serial", "file:/tmp/cartilage_last_run.log"])
 
-    # Input devices (virtio tablet + keyboard)
-    qemu_cmd.extend(["-device", "virtio-tablet-pci", "-device", "virtio-keyboard-pci"])
+    # Input devices: USB XHCI tablet + keyboard (built-in kernel drivers) + virtio input fallback
+    qemu_cmd.extend([
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-tablet,bus=xhci.0",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-device", "virtio-tablet-pci",
+        "-device", "virtio-keyboard-pci",
+    ])
 
 
     # Audio Subsystem (virtio-sound-pci attached to host pipewire/pa or driver=none in headless test)

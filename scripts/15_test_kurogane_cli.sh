@@ -15,12 +15,17 @@ cd "${REPO_ROOT}"
 export PYTHONPATH="${REPO_ROOT}/src:${PYTHONPATH:-}"
 
 PASS_COUNT=0
-
+SKIP_COUNT=0
 FAIL_COUNT=0
 
 log_pass() {
     echo "[PASS] $1"
     PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+log_skip() {
+    echo "[SKIP] $1"
+    SKIP_COUNT=$((SKIP_COUNT + 1))
 }
 
 log_fail() {
@@ -100,7 +105,7 @@ if [[ "$CAN_RUN_QEMU" = true ]]; then
         log_fail "Appliance QEMU test execution failed"
     fi
 else
-    log_pass "QEMU or kernel not available in runner environment; skipped live QEMU boot test"
+    log_skip "QEMU or kernel not available in runner environment; skipped live QEMU boot test"
 fi
 
 # Test 7: Universal ALSA dmix Platform Configuration
@@ -135,7 +140,7 @@ if [[ "$CAN_RUN_QEMU" = true ]]; then
         log_fail "VLC media player appliance failed verification"
     fi
 else
-    log_pass "QEMU or kernel not available in runner environment; skipped Foot/MPV/VLC boot tests"
+    log_skip "QEMU or kernel not available in runner environment; skipped Foot/MPV/VLC boot tests"
 fi
 
 # Test 9: Mode 2 Dynamic Hub Initializer Dry-Run (Task 11)
@@ -156,7 +161,7 @@ if [[ "$CAN_RUN_QEMU" = true ]]; then
         log_fail "Workstation Duo appliance failed verification"
     fi
 else
-    log_pass "QEMU or kernel not available in runner environment; skipped Workstation Duo boot test"
+    log_skip "QEMU or kernel not available in runner environment; skipped Workstation Duo boot test"
 fi
 
 # Test 11: Mode 2 Dynamic Hub UEFI Boot Verification (Task 12)
@@ -171,7 +176,7 @@ if [[ "$CAN_RUN_QEMU" = true ]] && ([[ -f build/kurogane_hub.img ]] || [[ -f bui
         log_fail "Dynamic Hub failed partition discovery or loop-mounting"
     fi
 else
-    log_pass "Dynamic Hub image or QEMU not present in environment; skipped hub boot verification"
+    log_skip "Dynamic Hub image or QEMU not present in environment; skipped hub boot verification"
 fi
 
 # Test 12: i3-Style Workstation with Sway Compositor (Task 14)
@@ -184,7 +189,7 @@ if [[ "$CAN_RUN_QEMU" = true ]]; then
         log_fail "i3-Style Workstation appliance failed verification"
     fi
 else
-    log_pass "QEMU or kernel not available in runner environment; skipped i3 workstation boot test"
+    log_skip "QEMU or kernel not available in runner environment; skipped i3 workstation boot test"
 fi
 
 # Test 13: Flagship Workstation-Full with Chromium, MPV, and Labwc
@@ -197,11 +202,11 @@ if [[ "$CAN_RUN_QEMU" = true ]]; then
         log_fail "Flagship Workstation-Full appliance failed verification"
     fi
 else
-    log_pass "QEMU or kernel not available in runner environment; skipped Workstation-Full boot test"
+    log_skip "QEMU or kernel not available in runner environment; skipped Workstation-Full boot test"
 fi
 
 echo "============================================================"
-echo "Phase 5 Verification Summary: ${PASS_COUNT} Passed, ${FAIL_COUNT} Failed"
+echo "Phase 5 Verification Summary: ${PASS_COUNT} Passed, ${SKIP_COUNT} Skipped, ${FAIL_COUNT} Failed"
 echo "============================================================"
 
 if [[ $FAIL_COUNT -eq 0 ]]; then

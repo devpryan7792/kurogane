@@ -171,9 +171,9 @@ kurogane-init (PID 1 Reactor)
   ├── epoll(7) Engine          # Single-threaded I/O event multiplexer (zero locks, zero busy-loops)
   ├── signalfd(2) Stream       # Atomic signal reception (SIGCHLD, SIGTERM, SIGINT, SIGPWR)
   ├── waitpid(-1, WNOHANG)     # Non-blocking O(1) zombie child reaper
-  ├── Stateful Wayland Proxy   # Intercepts /run/user/1000/wayland-0 with SCM_RIGHTS FD forwarding
-  ├── Cgroups v2 Governor      # memory.max 800MB glass box bounds
-  ├── Confinement Layers       # Seccomp-BPF (SIGSYS 159 kill), Landlock LSM (/data whitelist)
+  ├── Stateful Wayland Proxy   # Opt-in (`compositor: "proxy"`) on /run/user/1000/wayland-0 with SCM_RIGHTS forwarding
+  ├── Cgroups v2 Governor      # Dynamic RAM governor writing memory.max
+  ├── Confinement Layers       # Seccomp-BPF (BANNED_SYSCALLS denylist, SIGSYS 159 kill), Landlock LSM (FS ABI v1-v5)
   └── Deterministic State Machine
         ├── VfsAssembly        # Mounts /proc, /sys, /dev, /dev/pts, /dev/shm, /run, /tmp directly in Rust
         ├── CgroupInit         # Initializes /sys/fs/cgroup controller hierarchy & memory limits
@@ -192,7 +192,7 @@ kurogane-init (PID 1 Reactor)
 - When shutting down or receiving termination signals, forwards `SIGTERM` to the active child process group, awaits orderly exit or times out to `SIGKILL`, and executes in-kernel dirty buffer flush (`syncfs`) before unmounting.
 
 ### 6.2 Stateful Wayland Switchboard & SCM_RIGHTS Relay
-The integrated Wayland proxy bridges client connections to the private compositor socket (`wayland-internal`):
+When explicitly configured with `compositor: "proxy"`, the integrated Wayland proxy bridges client connections to the private compositor socket (`wayland-internal`):
 - **Wire Framing Inspection**: Strips unsafe capability globals (`wlr_screencopy_v1`, `zwp_virtual_keyboard_v1`) dynamically from client visibility.
 - **Ancillary FD Passing**: Wayland clients allocate shared memory buffers and GPU DRM handles, passing them as file descriptors via `SCM_RIGHTS` unix domain socket control messages. `kurogane-init` uses fixed-size zero-allocation `AncillaryFdBuffer` storage with non-blocking `recvmsg`/`sendmsg`, ensuring graphics pipelines execute without buffer starvation.
 - **Latency SLA**: Achieves ~15 µs proxy forwarding overhead.

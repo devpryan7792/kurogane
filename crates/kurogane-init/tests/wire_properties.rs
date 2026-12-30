@@ -175,4 +175,75 @@ proptest! {
         let _ = inspect_and_enforce_fd(raw_fd, BufferSealPolicy::RejectUnsealed);
         let _ = inspect_and_enforce_fd(raw_fd, BufferSealPolicy::AutoApplySeals);
     }
+
+    /// Invariant 9: Differential Stream Fuzzing on Circular Wire Buffer.
+    /// Ingesting arbitrary byte streams split into randomized chunk sizes must NEVER panic,
+    /// corrupt memory, or cause out-of-bounds indexing.
+    #[test]
+    fn test_differential_circular_stream_fuzz(
+        raw_stream in prop::collection::vec(any::<u8>(), 0..2048usize),
+        chunk_size in 1usize..128usize,
+    ) {
+        use kurogane_init::wayland_engine::{
+            extract_registry_global_interface, parse_registry_bind_payload, StaticWaylandFrame,
+        };
+
+        let mut ring = WireStreamBuffer::<1024>::new();
+        for chunk in raw_stream.chunks(chunk_size) {
+            let space = ring.writable_slice_mut();
+            let to_write = chunk.len().min(space.len());
+            if to_write > 0 {
+                space[..to_write].copy_from_slice(&chunk[..to_write]);
+                ring.commit_write(to_write);
+            }
+
+            while let Some(msg) = ring.next_message() {
+                let _ = StaticWaylandFrame::from_parts(
+                    msg.header.object_id,
+                    msg.header.opcode,
+                    msg.payload,
+                    &[],
+                );
+                let _ = parse_registry_bind_payload(msg.payload);
+                let _ = extract_registry_global_interface(msg.payload);
+            }
+        }
+    }
+
+    /// Invariant 10: Static Object Registry Invariant Verification.
+    /// Arbitrary insertions and lookups across 512-slot capacity must never corrupt probing sequences.
+    #[test]
+    fn test_static_object_registry_fuzz(
+        keys in prop::collection::vec(any::<u32>(), 1..64usize),
+    ) {
+        use kurogane_init::wayland_engine::{StaticObjectRegistry, WaylandInterface};
+
+        let mut reg = StaticObjectRegistry::<128>::new();
+        let mut shadow = std::collections::HashMap::new();
+
+        for &key in &keys {
+            let iface = match key % 5 {
+                0 => WaylandInterface::Display,
+                1 => WaylandInterface::Registry,
+                2 => WaylandInterface::Surface,
+                3 => WaylandInterface::Keyboard,
+                _ => WaylandInterface::Censored,
+            };
+            if reg.insert(key, iface) {
+                shadow.insert(key, iface);
+            }
+        }
+
+        // Verify all shadow entries match registry lookups
+        for (&key, &expected_iface) in &shadow {
+            prop_assert_eq!(reg.get(key), Some(expected_iface));
+        }
+
+        // Verify non-existent keys return None
+        for non_key in 0..100u32 {
+            if !shadow.contains_key(&non_key) {
+                prop_assert_eq!(reg.get(non_key), None);
+            }
+        }
+    }
 }
