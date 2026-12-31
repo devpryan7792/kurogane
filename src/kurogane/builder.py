@@ -44,16 +44,19 @@ def _tar_decompress_flags(archive_path: str) -> List[str]:
     raise ValueError(f"Unsupported archive compression format: {archive_path}")
 
 
-def _validate_archive_members(archive_path: str, dest_dir: str) -> None:
+def _validate_archive_members(archive_path: str, dest_dir: str) -> List[str]:
     """
     Validate all tar archive entries against path traversal, absolute paths,
-    special files, SUID/SGID modes, and link escapes using Python's tarfile
-    parser (avoiding fragile text splitting on `tar -tvf` output).
+    special files, and link escapes using Python's tarfile parser (avoiding
+    fragile text splitting on `tar -tvf` output). Returns relative paths of
+    any SUID/SGID entries so callers strip 0o6000 bits after extraction
+    (official Arch packages such as `krb5` ship `usr/bin/ksu` with a setuid bit).
     """
     import tarfile
 
     dest_real = os.path.realpath(dest_dir)
     symlink_paths: set[str] = set()
+    suid_paths: List[str] = []
 
     try:
         tf = tarfile.open(archive_path, mode="r:*")
@@ -82,15 +85,13 @@ def _validate_archive_members(archive_path: str, dest_dir: str) -> None:
                     f"Path traversal ('..') rejected in archive '{archive_path}': {member_path!r}"
                 )
 
-            # Reject special files (devices, FIFOs) and SUID/SGID binaries.
+            # Reject special files (devices, FIFOs).
             if member.isdev() or member.isfifo():
                 raise ValueError(
                     f"Special file (device/FIFO) rejected in archive '{archive_path}': {member_path!r}"
                 )
-            if member.mode & 0o6000:
-                raise ValueError(
-                    f"SUID/SGID mode ({oct(member.mode)}) rejected in archive '{archive_path}': {member_path!r}"
-                )
+            if member.mode & 0o6000 and path_parts:
+                suid_paths.append("/".join(path_parts))
 
             # Ensure we do not write through an earlier symlink directory inside the archive
             for depth in range(1, len(path_parts)):
@@ -130,15 +131,17 @@ def _validate_archive_members(archive_path: str, dest_dir: str) -> None:
                                 f"Symlink target escapes staging directory in '{archive_path}': "
                                 f"{member_path!r} -> {lt!r}"
                             )
+    return suid_paths
 
 
 def _extract_tar_archive_safely(archive_path: str, dest_dir: str) -> None:
-    """Validate and safely extract a compressed tar archive into dest_dir."""
-    _validate_archive_members(archive_path, dest_dir)
+    """Validate and safely extract a compressed tar archive into dest_dir, stripping SUID/SGID bits."""
+    suid_paths = _validate_archive_members(archive_path, dest_dir)
     flags = _tar_decompress_flags(archive_path)
     tar_cmd = [
         "tar",
         *flags,
+        "--no-same-owner",
         "-xf",
         archive_path,
         "-C",
@@ -152,6 +155,16 @@ def _extract_tar_archive_safely(archive_path: str, dest_dir: str) -> None:
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
         raise RuntimeError(f"Extracting archive '{archive_path}' failed: {detail}")
+    if suid_paths:
+        import stat
+        for rel in suid_paths:
+            target = os.path.join(dest_dir, rel)
+            try:
+                st = os.lstat(target)
+                if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o6000):
+                    os.chmod(target, stat.S_IMODE(st.st_mode) & ~0o6000)
+            except OSError:
+                pass
 
 
 def _write_env_file(env_path: str, env_vars: Dict[str, str]) -> None:

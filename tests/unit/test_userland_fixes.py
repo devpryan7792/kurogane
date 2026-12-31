@@ -236,7 +236,7 @@ def test_tar_validator_rejects_fifo_suid_and_delimiter_spoof(tmp_path):
     with pytest.raises(ValueError, match="FIFO|Special"):
         builder._validate_archive_members(fifo_tar, str(dest))
 
-    # SUID bit rejected
+    # SUID bit stripped after safe extraction (Arch packages such as krb5 ship 0o4755 usr/bin/ksu)
     def add_suid(tf):
         ti = tarfile.TarInfo("usr/bin/helper")
         ti.mode = 0o4755
@@ -244,8 +244,10 @@ def test_tar_validator_rejects_fifo_suid_and_delimiter_spoof(tmp_path):
         tf.addfile(ti, io.BytesIO(b"x"))
 
     suid_tar = make_tar("suid.tar", add_suid)
-    with pytest.raises(ValueError, match="SUID"):
-        builder._validate_archive_members(suid_tar, str(dest))
+    assert builder._validate_archive_members(suid_tar, str(dest)) == ["usr/bin/helper"]
+    builder._extract_tar_archive_safely(suid_tar, str(dest))
+    extracted = dest / "usr" / "bin" / "helper"
+    assert (extracted.stat().st_mode & 0o6000) == 0
 
     # Hardlink with " link to " delimiter spoofing traversal rejected
     def add_hardlink_escape(tf):
