@@ -878,6 +878,9 @@ pub struct ClientSession {
     pub registry_ids: StaticArraySet<u32, 16>, // Dynamically tracked wl_registry object IDs
     pub object_interfaces: StaticObjectRegistry<512>,
     pub suppressed_global_names: StaticArraySet<u32, 32>,
+    /// Per-registry censored globals `(registry_id, global_name)` so a `global_remove`
+    /// on one registry cannot clear censorship on another registry.
+    pub suppressed_registry_globals: StaticArraySet<(u32, u32), 64>,
     pub seal_policy: crate::BufferSealPolicy,
 }
 
@@ -910,6 +913,7 @@ impl ClientSession {
             registry_ids,
             object_interfaces,
             suppressed_global_names: StaticArraySet::new(),
+            suppressed_registry_globals: StaticArraySet::new(),
             seal_policy,
         })
     }
@@ -1284,8 +1288,10 @@ impl ClientSession {
                 if new_id == 0 || new_id == 1 {
                     return Err(Errno::EPROTO);
                 }
-                // If name is suppressed or interface is blacklisted: censor and drop!
-                if self.suppressed_global_names.contains(&name)
+                // If (registry_id, name) is suppressed or interface is blacklisted: censor and drop!
+                if self
+                    .suppressed_registry_globals
+                    .contains(&(frame.object_id, name))
                     || is_blacklisted_interface(iface_str)
                 {
                     println!(
@@ -1450,12 +1456,17 @@ impl ClientSession {
                             } else {
                                 0
                             };
-                            if name > 0
-                                && !self.suppressed_global_names.contains(&name)
-                                && !self.suppressed_global_names.push(name)
-                            {
-                                // Fail closed if suppressed global set overflows.
-                                return Err(Errno::EPROTO);
+                            if name > 0 {
+                                let pair = (frame.object_id, name);
+                                if !self.suppressed_registry_globals.contains(&pair)
+                                    && !self.suppressed_registry_globals.push(pair)
+                                {
+                                    // Fail closed if per-registry suppressed global set overflows.
+                                    return Err(Errno::EPROTO);
+                                }
+                                if !self.suppressed_global_names.contains(&name) {
+                                    let _ = self.suppressed_global_names.push(name);
+                                }
                             }
                             println!(
                                 "\x1b[1;33m[kurogane-proxy]\x1b[0m CENSORED restricted Wayland interface: '{}' (name: {})",
@@ -1473,10 +1484,22 @@ impl ClientSession {
                             frame.data[10],
                             frame.data[11],
                         ]);
-                        if self.suppressed_global_names.remove(&name) {
+                        if self
+                            .suppressed_registry_globals
+                            .remove(&(frame.object_id, name))
+                        {
+                            let still_suppressed_elsewhere = self
+                                .suppressed_registry_globals
+                                .elements
+                                .iter()
+                                .flatten()
+                                .any(|&(_, n)| n == name);
+                            if !still_suppressed_elsewhere {
+                                self.suppressed_global_names.remove(&name);
+                            }
                             println!(
-                                "\x1b[1;33m[kurogane-proxy]\x1b[0m CENSORED global_remove for previously censored global name: {}",
-                                name
+                                "\x1b[1;33m[kurogane-proxy]\x1b[0m CENSORED global_remove for previously censored global name: {} (registry {})",
+                                name, frame.object_id
                             );
                             continue; // Drop global_remove for suppressed name
                         }
@@ -1624,6 +1647,21 @@ mod tests {
         // global_remove for previously censored global must also be suppressed!
         assert_eq!(session.client_out_queue.len(), 0);
         assert!(!session.suppressed_global_names.contains(&14));
+
+        // Multi-registry isolation: a global_remove on registry 43 must NOT clear
+        // censorship of global name 14 on registry 42.
+        assert!(session.registry_ids.push(43));
+        assert!(session.suppressed_registry_globals.push((42, 14)));
+        assert!(session.suppressed_registry_globals.push((43, 14)));
+        let mut rem_43 = Vec::new();
+        rem_43.extend_from_slice(&43u32.to_ne_bytes());
+        rem_43.extend_from_slice(&1u16.to_ne_bytes());
+        rem_43.extend_from_slice(&12u16.to_ne_bytes());
+        rem_43.extend_from_slice(&14u32.to_ne_bytes());
+        session.server_in_buf.extend_from_slice(&rem_43);
+        let _ = session.step_server_in();
+        assert!(session.suppressed_registry_globals.contains(&(42, 14)));
+        assert!(!session.suppressed_registry_globals.contains(&(43, 14)));
     }
 
     #[test]
