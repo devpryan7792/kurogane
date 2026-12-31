@@ -1017,10 +1017,12 @@ pub fn spawn_sandboxed_appliance_with_identity(
     let run_c = std::ffi::CString::new(run_scope)
         .unwrap_or_else(|_| std::ffi::CString::new("/run/user/1000").unwrap());
     let dev_c = std::ffi::CString::new("/dev").unwrap();
+    let shm_c = std::ffi::CString::new("/dev/shm").unwrap();
     let tmp_c = std::ffi::CString::new("/tmp").unwrap();
     let data_ptr = data_c.as_ptr() as usize;
     let run_ptr = run_c.as_ptr() as usize;
     let dev_ptr = dev_c.as_ptr() as usize;
+    let shm_ptr = shm_c.as_ptr() as usize;
     let tmp_ptr = tmp_c.as_ptr() as usize;
 
     let bpf_filter = seccomp::compile_appliance_bpf_filter();
@@ -1053,6 +1055,11 @@ pub fn spawn_sandboxed_appliance_with_identity(
                 sandbox::LandlockPathRuleRaw {
                     path: dev_ptr as *const libc::c_char,
                     allowed_access: sandbox::LANDLOCK_DEV_RW_FS,
+                    required: false,
+                },
+                sandbox::LandlockPathRuleRaw {
+                    path: shm_ptr as *const libc::c_char,
+                    allowed_access: sandbox::LANDLOCK_RUNTIME_DIR_FS,
                     required: false,
                 },
             ];
