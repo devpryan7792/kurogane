@@ -453,10 +453,13 @@ def build_appliance(
     base_requested = manifest["runtime"].get("base_image")
     base_img = find_base_image(engine, build_dir, base_requested)
     print(f"[1/5] Extracting base image ({os.path.basename(base_img)}) via fsck.erofs...")
-    staging_dir = tempfile.mkdtemp(prefix=f"kurogane_build_{app_name}_")
+    staging_dir = tempfile.mkdtemp(prefix=f".staging_{app_name}_", dir=build_dir)
 
     try:
-        extract_cmd = ["fsck.erofs", f"--extract={staging_dir}", base_img]
+        extract_cmd = ["fsck.erofs"]
+        if os.geteuid() != 0:
+            extract_cmd.append("--no-preserve")
+        extract_cmd.extend([f"--extract={staging_dir}", base_img])
         res = subprocess.run(extract_cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"Base extraction failed: {res.stderr.strip()}")
