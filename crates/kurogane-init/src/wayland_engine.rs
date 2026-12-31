@@ -758,6 +758,66 @@ impl ObjectLookup for std::collections::HashMap<u32, WaylandInterface> {
     }
 }
 
+/// Bounded dynamic Wayland object table backed by `HashMap`, allowing real
+/// multi-window apps/browsers well past 512 live objects while still capping
+/// total tracked objects against memory-exhaustion DoS.
+#[derive(Clone, Debug)]
+pub struct BoundedObjectRegistry<const MAX_CAPACITY: usize = 65_536> {
+    map: std::collections::HashMap<u32, WaylandInterface>,
+}
+
+impl<const MAX_CAPACITY: usize> Default for BoundedObjectRegistry<MAX_CAPACITY> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_CAPACITY: usize> BoundedObjectRegistry<MAX_CAPACITY> {
+    pub fn new() -> Self {
+        Self {
+            map: std::collections::HashMap::with_capacity(256),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        MAX_CAPACITY
+    }
+
+    pub fn insert(&mut self, key: u32, value: WaylandInterface) -> bool {
+        if !self.map.contains_key(&key) && self.map.len() >= MAX_CAPACITY {
+            return false;
+        }
+        self.map.insert(key, value);
+        true
+    }
+
+    pub fn get(&self, key: u32) -> Option<WaylandInterface> {
+        self.map.get(&key).copied()
+    }
+
+    pub fn contains_key(&self, key: u32) -> bool {
+        self.map.contains_key(&key)
+    }
+
+    pub fn remove(&mut self, key: u32) -> Option<WaylandInterface> {
+        self.map.remove(&key)
+    }
+}
+
+impl<const MAX_CAPACITY: usize> ObjectLookup for BoundedObjectRegistry<MAX_CAPACITY> {
+    fn get_interface(&self, object_id: u32) -> Option<WaylandInterface> {
+        self.get(object_id)
+    }
+}
+
 /// Parses interface name from a wl_registry.global wire frame if valid without heap allocation.
 pub fn extract_registry_global_interface(data: &[u8]) -> Option<&str> {
     if data.len() < 16 {
@@ -876,7 +936,7 @@ pub struct ClientSession {
     pub client_out_queue: VecDeque<WaylandFrame>,
     pub server_out_queue: VecDeque<WaylandFrame>,
     pub registry_ids: StaticArraySet<u32, 16>, // Dynamically tracked wl_registry object IDs
-    pub object_interfaces: StaticObjectRegistry<512>,
+    pub object_interfaces: BoundedObjectRegistry<65_536>,
     pub suppressed_global_names: StaticArraySet<u32, 32>,
     /// Per-registry censored globals `(registry_id, global_name)` so a `global_remove`
     /// on one registry cannot clear censorship on another registry.
@@ -896,7 +956,7 @@ impl ClientSession {
     ) -> std::io::Result<Self> {
         client.set_nonblocking(true)?;
         server.set_nonblocking(true)?;
-        let mut object_interfaces = StaticObjectRegistry::new();
+        let mut object_interfaces = BoundedObjectRegistry::new();
         object_interfaces.insert(1, WaylandInterface::Display);
         // Do NOT hardcode object ID 2 as wl_registry: clients may call wl_display.sync first.
         // Registry IDs are tracked dynamically from wl_display.get_registry (object 1, opcode 1).

@@ -100,6 +100,20 @@ pub const SYS_CLONE: u32 = 56;
 pub const SYS_CLONE3: u32 = 435;
 #[cfg(target_arch = "x86_64")]
 pub const SYS_IOCTL: u32 = 16;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PIDFD_GETFD: u32 = 438;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FSOPEN: u32 = 430;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_CHROOT: u32 = 161;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_SWAPON: u32 = 167;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_MKNODAT: u32 = 259;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_FANOTIFY_INIT: u32 = 300;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_NAME_TO_HANDLE_AT: u32 = 303;
 
 #[cfg(target_arch = "aarch64")]
 pub const SYS_PTRACE: u32 = 117;
@@ -165,6 +179,26 @@ pub const SYS_CLONE: u32 = 220;
 pub const SYS_CLONE3: u32 = 435;
 #[cfg(target_arch = "aarch64")]
 pub const SYS_IOCTL: u32 = 29;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_PIDFD_GETFD: u32 = 438;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_FSOPEN: u32 = 430;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_CHROOT: u32 = 51;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_SWAPON: u32 = 224;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_MKNODAT: u32 = 33;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_FANOTIFY_INIT: u32 = 262;
+#[cfg(target_arch = "aarch64")]
+pub const SYS_NAME_TO_HANDLE_AT: u32 = 264;
+
+/// All Linux namespace-creation flags checked on `clone(2)` `args[0]`:
+/// `CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET`.
+pub const CLONE_ALL_NEWNS_FLAGS: u32 = 0x7E02_0000;
+/// `TIOCLINUX` virtual console ioctl checked on `ioctl(2)` `args[1]`.
+pub const IOCTL_TIOCLINUX: u32 = 0x541C;
 
 /// `CLONE_NEWUSER` flag checked on `clone(2)` `args[0]`.
 pub const CLONE_NEWUSER_FLAG: u32 = 0x1000_0000;
@@ -213,6 +247,13 @@ pub const BANNED_SYSCALLS: &[u32] = &[
     SYS_SYSLOG,
     SYS_CLOCK_SETTIME,
     SYS_SETTIMEOFDAY,
+    SYS_PIDFD_GETFD,
+    SYS_FSOPEN,
+    SYS_CHROOT,
+    SYS_SWAPON,
+    SYS_MKNODAT,
+    SYS_FANOTIFY_INIT,
+    SYS_NAME_TO_HANDLE_AT,
 ];
 
 #[inline]
@@ -378,8 +419,9 @@ pub fn compile_bpf_filter(banned: &[u32]) -> Vec<sock_filter> {
 pub fn compile_appliance_bpf_filter() -> Vec<sock_filter> {
     let mut builder = BpfProgramBuilder::native()
         .default_action(SECCOMP_RET_ALLOW)
-        .kill_syscall_if_arg_bitmask(SYS_CLONE, SECCOMP_DATA_ARGS0_LO, CLONE_NEWUSER_FLAG)
+        .kill_syscall_if_arg_bitmask(SYS_CLONE, SECCOMP_DATA_ARGS0_LO, CLONE_ALL_NEWNS_FLAGS)
         .kill_syscall_if_arg_eq(SYS_IOCTL, SECCOMP_DATA_ARGS1_LO, IOCTL_TIOCSTI)
+        .kill_syscall_if_arg_eq(SYS_IOCTL, SECCOMP_DATA_ARGS1_LO, IOCTL_TIOCLINUX)
         .syscall_action(SYS_CLONE3, libc::SECCOMP_RET_ERRNO | (libc::ENOSYS as u32));
     for &nr in BANNED_SYSCALLS {
         builder = builder.kill_syscall(nr);
@@ -518,8 +560,15 @@ mod tests {
         let filter = compile_appliance_bpf_filter();
         assert!(filter.len() <= u16::MAX as usize);
         assert!(filter.len() < 4096);
-        assert!(filter.iter().any(|ins| ins.k == CLONE_NEWUSER_FLAG
+        assert_eq!(
+            CLONE_ALL_NEWNS_FLAGS & CLONE_NEWUSER_FLAG,
+            CLONE_NEWUSER_FLAG
+        );
+        assert!(filter.iter().any(|ins| ins.k == CLONE_ALL_NEWNS_FLAGS
             && ins.code == (BPF_JMP | libc::BPF_JSET | BPF_K) as u16));
+        assert!(filter
+            .iter()
+            .any(|ins| ins.k == IOCTL_TIOCLINUX && ins.code == (BPF_JMP | BPF_JEQ | BPF_K) as u16));
         assert!(filter
             .iter()
             .any(|ins| ins.k == IOCTL_TIOCSTI && ins.code == (BPF_JMP | BPF_JEQ | BPF_K) as u16));

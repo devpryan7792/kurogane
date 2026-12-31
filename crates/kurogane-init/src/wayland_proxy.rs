@@ -168,6 +168,10 @@ pub fn run_standalone_reactor(
 
     let listener = UnixListener::bind(proxy_path)
         .map_err(|_| KuroganeError::WaylandProxyError("Failed to bind proxy socket"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(proxy_path, std::fs::Permissions::from_mode(0o660));
+    }
     listener
         .set_nonblocking(true)
         .map_err(|_| KuroganeError::WaylandProxyError("Failed to set nonblocking on listener"))?;

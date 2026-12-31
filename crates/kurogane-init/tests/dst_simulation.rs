@@ -230,12 +230,13 @@ fn test_dst_overflow_wrap_and_torn_ledger_boundaries() {
     sess.client_in_buf.extend_from_slice(&req_overflow);
     assert_eq!(sess.step_client_in(), Err(Errno::EPROTO));
 
-    // 2. ObjectRegistry > 512 fails closed with EPROTO (never silently drops inserts)
+    // 2. Dynamic BoundedObjectRegistry handles > 512 live objects (browsers/toolkits)
+    //    and still fails closed with EPROTO when reaching its real capacity limit (65_536).
     let (c3, _c4) = UnixStream::pair().unwrap();
     let (s3, _s4) = UnixStream::pair().unwrap();
     let mut sess2 = ClientSession::new(c3, s3).unwrap();
     sess2.register_interface(2, WaylandInterface::Compositor);
-    for id in 3u32..513u32 {
+    for id in 3u32..1024u32 {
         let mut req = Vec::with_capacity(12);
         req.extend_from_slice(&2u32.to_ne_bytes());
         req.extend_from_slice(&0u16.to_ne_bytes());
@@ -245,12 +246,20 @@ fn test_dst_overflow_wrap_and_torn_ledger_boundaries() {
         assert!(sess2.step_client_in().is_ok());
         sess2.server_out_queue.clear();
     }
-    let mut req513 = Vec::with_capacity(12);
-    req513.extend_from_slice(&2u32.to_ne_bytes());
-    req513.extend_from_slice(&0u16.to_ne_bytes());
-    req513.extend_from_slice(&12u16.to_ne_bytes());
-    req513.extend_from_slice(&9999u32.to_ne_bytes());
-    sess2.client_in_buf.extend_from_slice(&req513);
+    let cap = sess2.object_interfaces.capacity();
+    let mut next_id = 2000u32;
+    while sess2.object_interfaces.len() < cap {
+        assert!(sess2
+            .object_interfaces
+            .insert(next_id, WaylandInterface::Surface));
+        next_id += 1;
+    }
+    let mut req_over = Vec::with_capacity(12);
+    req_over.extend_from_slice(&2u32.to_ne_bytes());
+    req_over.extend_from_slice(&0u16.to_ne_bytes());
+    req_over.extend_from_slice(&12u16.to_ne_bytes());
+    req_over.extend_from_slice(&999_999u32.to_ne_bytes());
+    sess2.client_in_buf.extend_from_slice(&req_over);
     assert_eq!(sess2.step_client_in(), Err(Errno::EPROTO));
 
     // 3. WireStreamBuffer wrapped > 4096 B frame decodes cleanly; oversized returns Err

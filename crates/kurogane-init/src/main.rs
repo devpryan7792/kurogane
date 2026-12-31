@@ -420,16 +420,20 @@ fn shell_escape_single(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-fn ensure_runtime_dir(path: &Path) {
+fn ensure_runtime_dir_owner(path: &Path, uid: u32, gid: u32, mode: u32) {
     if !path.exists() {
         let _ = fs::create_dir_all(path);
     }
     if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
         unsafe {
-            libc::chown(c_path.as_ptr(), 1000, 1000);
-            libc::chmod(c_path.as_ptr(), 0o700);
+            libc::chown(c_path.as_ptr(), uid, gid);
+            libc::chmod(c_path.as_ptr(), mode);
         }
     }
+}
+
+fn ensure_runtime_dir(path: &Path) {
+    ensure_runtime_dir_owner(path, 1000, 1000, 0o700);
 }
 
 fn resolve_bin(name: &str) -> Option<String> {
@@ -569,7 +573,11 @@ fn spawn_sandboxed_proxy(
             if seccomp::apply_seccomp_filter_raw(&bpf_filter) != 0 {
                 libc::_exit(sandbox::exit_code::PRIVILEGE_SECCOMP_FAILED);
             }
-            if sandbox::drop_privileges_fail_closed(1000, 1000).is_err() {
+            // Run proxy under UID 1001 / GID 1000 so it can connect to `/run/kurogane-comp`
+            // (1001:1001 0700) and bind `/run/user/1000/wayland-0` (1001:1000 0660) while
+            // untrusted client UID 1000 cannot unlink sockets, access `/run/kurogane-comp`,
+            // or signal the compositor/proxy processes.
+            if sandbox::drop_privileges_fail_closed(1001, 1000).is_err() {
                 libc::_exit(sandbox::exit_code::PRIVILEGE_RETAINED_ROOT);
             }
             Ok(())
@@ -637,25 +645,31 @@ pub fn execution() -> Result<ShutdownAction, KuroganeError> {
     let (target_bin, target_args, is_proxy_client): (String, Vec<String>, bool) =
         if config.compositor == "proxy" {
             let comp_runtime_dir = Path::new("/run/kurogane-comp");
-            ensure_runtime_dir(comp_runtime_dir);
+            // Isolate compositor & proxy on UID 1001 from untrusted client UID 1000.
+            // Sticky bit 0o1770 on /run/user/1000 lets UID 1000 create its own files and
+            // connect to wayland-0 (owned 1001:1000 0660) without unlinking proxy sockets.
+            ensure_runtime_dir_owner(comp_runtime_dir, 1001, 1001, 0o700);
+            ensure_runtime_dir_owner(run_user, 1001, 1000, 0o1770);
             let comp_sock = "/run/kurogane-comp/wayland-0";
             let proxy_sock = "/run/user/1000/wayland-0";
             let _ = fs::remove_file(comp_sock);
             let _ = fs::remove_file(proxy_sock);
 
-            // 1. Spawn backend compositor bound to /run/kurogane-comp/wayland-0
+            // 1. Spawn backend compositor bound to /run/kurogane-comp/wayland-0 under UID 1001
             let backend_bin = resolve_bin(&config.proxy_backend).ok_or(
                 KuroganeError::WaylandProxyError("proxy_backend compositor binary not found"),
             )?;
             let holder_str = self_exe.to_string_lossy().to_string();
             let (comp_exe, comp_args) =
                 build_compositor_invocation(&backend_bin, "", &[], Some(&holder_str));
-            let comp_pid = spawn_sandboxed_appliance_with_runtime(
+            let comp_pid = spawn_sandboxed_appliance_with_identity(
                 &comp_exe,
                 &comp_args,
                 "/data",
                 "/run/kurogane-comp",
                 true,
+                1001,
+                1001,
             )?;
             backend_comp_pid = Some(comp_pid);
 
@@ -863,6 +877,26 @@ pub fn spawn_sandboxed_appliance_with_runtime(
     xdg_runtime_dir: &str,
     is_compositor: bool,
 ) -> Result<nix::unistd::Pid, KuroganeError> {
+    spawn_sandboxed_appliance_with_identity(
+        target_bin,
+        target_args,
+        data_dir,
+        xdg_runtime_dir,
+        is_compositor,
+        1000,
+        1000,
+    )
+}
+
+pub fn spawn_sandboxed_appliance_with_identity(
+    target_bin: &str,
+    target_args: &[String],
+    data_dir: &str,
+    xdg_runtime_dir: &str,
+    is_compositor: bool,
+    uid: u32,
+    gid: u32,
+) -> Result<nix::unistd::Pid, KuroganeError> {
     let mut cmd = Command::new(target_bin);
     cmd.args(target_args);
     cmd.env("XDG_RUNTIME_DIR", xdg_runtime_dir);
@@ -880,10 +914,18 @@ pub fn spawn_sandboxed_appliance_with_runtime(
     cmd.env("XCURSOR_THEME", "Adwaita");
     cmd.env("XCURSOR_SIZE", "24");
 
-    // Pre-allocate null-terminated CStrings before fork(2) to guarantee async-signal-safety
+    // Pre-allocate null-terminated CStrings before fork(2) to guarantee async-signal-safety.
+    // Compositors need `/run` (for `/run/seatd.sock`); untrusted clients are scoped strictly
+    // to their own `xdg_runtime_dir` so they cannot reach `/run/kurogane-comp` or `/run/seatd.sock`.
     let data_c = std::ffi::CString::new(data_dir)
         .unwrap_or_else(|_| std::ffi::CString::new("/data").unwrap());
-    let run_c = std::ffi::CString::new("/run").unwrap();
+    let run_scope = if is_compositor {
+        "/run"
+    } else {
+        xdg_runtime_dir
+    };
+    let run_c = std::ffi::CString::new(run_scope)
+        .unwrap_or_else(|_| std::ffi::CString::new("/run/user/1000").unwrap());
     let dev_c = std::ffi::CString::new("/dev").unwrap();
     let tmp_c = std::ffi::CString::new("/tmp").unwrap();
     let data_ptr = data_c.as_ptr() as usize;
@@ -936,7 +978,7 @@ pub fn spawn_sandboxed_appliance_with_runtime(
             }
 
             // 3. Atomic fail-closed privilege drop + bounding set drop + capability zeroing + dumpable=0
-            if sandbox::drop_privileges_fail_closed(1000, 1000).is_err() {
+            if sandbox::drop_privileges_fail_closed(uid, gid).is_err() {
                 libc::_exit(sandbox::exit_code::PRIVILEGE_RETAINED_ROOT);
             }
 
