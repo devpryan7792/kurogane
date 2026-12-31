@@ -1427,7 +1427,23 @@ fn main() {
                 current_state = current_state.step(init_vfs());
             }
             SupervisorState::CgroupInit => {
-                current_state = current_state.step(init_cgroups());
+                let recipe_mb =
+                    fs::read_to_string(Path::new(kurogane_init::CONFIG_DIR).join("memory"))
+                        .ok()
+                        .and_then(|s| {
+                            let t = s.trim();
+                            if let Some(g) = t.strip_suffix('G').or_else(|| t.strip_suffix('g')) {
+                                g.parse::<u64>().ok().map(|v| v.saturating_mul(1024))
+                            } else if let Some(m) =
+                                t.strip_suffix('M').or_else(|| t.strip_suffix('m'))
+                            {
+                                m.parse::<u64>().ok()
+                            } else {
+                                t.parse::<u64>().ok()
+                            }
+                        })
+                        .filter(|&mb| mb > 0);
+                current_state = current_state.step(init_cgroups_with_governor(recipe_mb));
             }
             SupervisorState::HardwareArbitration => {
                 current_state = current_state.step(hardware_arbitration());
