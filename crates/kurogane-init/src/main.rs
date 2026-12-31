@@ -324,6 +324,7 @@ pub fn hardware_arbitration() -> Result<(), KuroganeError> {
             let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o660));
         }
     }
+    populate_udev_input_db();
 
     // `seatd` is started in `execution()` AFTER `SignalManager::new()` so its PID is tracked.
     let choice = hardware::DrmManager::interrogate_drm();
@@ -333,6 +334,67 @@ pub fn hardware_arbitration() -> Result<(), KuroganeError> {
         choice
     );
     Ok(())
+}
+
+/// Writes minimal `/run/udev/data/c<MAJOR>:<MINOR>` records for `/sys/class/input/event*`
+/// so `libinput` discovers keyboards, mice, and tablets without running `systemd-udevd`.
+fn populate_udev_input_db() {
+    let udev_data = Path::new("/run/udev/data");
+    if fs::create_dir_all(udev_data).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir("/sys/class/input") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("event") {
+            continue;
+        }
+        let dev_path = entry.path().join("dev");
+        let Ok(majmin) = fs::read_to_string(&dev_path) else {
+            continue;
+        };
+        let majmin = majmin.trim();
+        if majmin.is_empty() || !majmin.contains(':') {
+            continue;
+        }
+        let cap_ev_hex = fs::read_to_string(entry.path().join("device/capabilities/ev"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let cap_key_hex = fs::read_to_string(entry.path().join("device/capabilities/key"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let ev_bits = u64::from_str_radix(&cap_ev_hex, 16).unwrap_or(0);
+        // Linux input-event-codes.h: EV_KEY=0x01, EV_REL=0x02, EV_ABS=0x03
+        let has_key = (ev_bits & (1 << 1)) != 0;
+        let has_rel = (ev_bits & (1 << 2)) != 0;
+        let has_abs = (ev_bits & (1 << 3)) != 0;
+        // Distinguish full keyboard (non-empty high key mask) from buttons/mice
+        let key_words: Vec<&str> = cap_key_hex.split_whitespace().collect();
+        let is_kbd = has_key && key_words.len() >= 2;
+        let is_mouse = has_rel;
+        let is_tablet = has_abs && !has_rel;
+
+        let mut db = String::from("I:1000\nE:ID_INPUT=1\nE:ID_SEAT=seat0\n");
+        if is_kbd {
+            db.push_str("E:ID_INPUT_KEYBOARD=1\n");
+        }
+        if is_mouse {
+            db.push_str("E:ID_INPUT_MOUSE=1\n");
+        }
+        if is_tablet {
+            db.push_str("E:ID_INPUT_TABLET=1\n");
+        }
+        if has_key && !is_kbd {
+            db.push_str("E:ID_INPUT_KEY=1\n");
+        }
+        let out_file = udev_data.join(format!("c{}", majmin));
+        let _ = fs::write(&out_file, db);
+    }
 }
 
 /// Helper function to generate universal ALSA dmix configuration (delegates to `AlsaManager`).
