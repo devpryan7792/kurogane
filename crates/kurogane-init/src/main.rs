@@ -272,12 +272,32 @@ pub fn hardware_arbitration() -> Result<(), KuroganeError> {
     if !Path::new("/dev/dri/card0").exists() {
         let _ = Command::new("modprobe").arg("virtio-gpu").status();
     }
+    hardware::DrmManager::trigger_sysfs_coldplug();
+    // Wait briefly for virtio-gpu udev/devtmpfs nodes (card0, renderD128) to appear
+    let start_dri = std::time::Instant::now();
+    while start_dri.elapsed() < std::time::Duration::from_millis(500) {
+        if Path::new("/dev/dri/card0").exists() && Path::new("/dev/dri/renderD128").exists() {
+            break;
+        }
+        timer::MonotonicTimer::sleep(std::time::Duration::from_millis(10));
+    }
+    let cfg = SupervisorConfig::load_from_dir(kurogane_init::CONFIG_DIR);
+    let comp_uid = if cfg.compositor == "proxy" {
+        1001
+    } else {
+        1000
+    };
     if let Ok(entries) = fs::read_dir("/dev/dri") {
         for entry in entries.flatten() {
-            let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o660));
+            let p = entry.path();
+            if let Ok(c_p) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) {
+                unsafe {
+                    libc::chown(c_p.as_ptr(), comp_uid, comp_uid);
+                }
+            }
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o660));
         }
     }
-    hardware::DrmManager::trigger_sysfs_coldplug();
     let _ = fs::create_dir_all("/dev/input");
     if let Ok(c_inp) = std::ffi::CString::new("/dev/input") {
         unsafe {
