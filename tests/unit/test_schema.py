@@ -182,3 +182,34 @@ def test_schema_drift_fixes_match_jsonschema():
     m["display"]["entrypoint"] = "/usr/bin/workstation-session"
     with pytest.raises(ValidationError, match="single-application"):
         validate_manifest(m)
+
+
+def test_schema_rejects_trailing_newlines_and_missing_jsonschema():
+    import builtins
+    from unittest.mock import patch
+
+    m = _base_manifest()
+    m["appliance"]["name"] = "evil\n"
+    with pytest.raises(ValidationError):
+        validate_manifest(m)
+
+    m = _base_manifest()
+    m["hardware"]["memory"] = "512M\n"
+    with pytest.raises(ValidationError):
+        validate_manifest(m)
+
+    m = _base_manifest()
+    m["storage"]["quota"] = "64M\n"
+    with pytest.raises(ValidationError):
+        validate_manifest(m)
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "jsonschema":
+            raise ImportError("mocked missing jsonschema")
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=fake_import):
+        with pytest.raises(ValidationError, match="jsonschema"):
+            validate_with_jsonschema(_base_manifest())

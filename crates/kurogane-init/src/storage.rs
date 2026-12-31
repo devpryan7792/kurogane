@@ -183,7 +183,7 @@ impl StorageStateLedger {
     pub fn read_latest_state(path: &Path) -> Result<Option<LedgerBlock>, KuroganeError> {
         let mut file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
         {
             Ok(f) => f,
@@ -196,9 +196,23 @@ impl StorageStateLedger {
             }
         };
 
-        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
-        let (data, len) = Self::read_bounded_slots(&mut file)?;
+        let meta = file.metadata().map_err(|e| {
+            KuroganeError::StorageError(format!("Failed to stat ledger file: {}", e))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(KuroganeError::StorageError(
+                "Ledger path is not a regular file".into(),
+            ));
+        }
+
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
+            return Err(KuroganeError::StorageError(
+                "Failed to acquire shared lock on ledger file".into(),
+            ));
+        }
+        let read_res = Self::read_bounded_slots(&mut file);
         let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        let (data, len) = read_res?;
 
         if len == 0 {
             return Err(KuroganeError::StorageError(

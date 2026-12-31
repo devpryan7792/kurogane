@@ -16,11 +16,11 @@ ALLOWED_DISPLAY_MODES = ("desktop", "kiosk")
 ALLOWED_STORAGE_MODES = ("ephemeral", "persistent", "host-access")
 ALLOWED_ACCEL_MODES = ("auto", "virtio-gpu", "intel", "amd", "software")
 
-_APP_NAME_RE = re.compile(r"^[a-z0-9_-]+$")
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_QUOTA_RE = re.compile(r"^[1-9][0-9]*[KMGkmg]?$")
-_MEMORY_RE = re.compile(r"^[1-9][0-9]*[MGmg]?$")
-_MOUNT_POINT_RE = re.compile(r"^/[^\x00\r\n]*$")
+_APP_NAME_RE = re.compile(r"\A[a-z0-9_-]+\Z")
+_ENV_KEY_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_QUOTA_RE = re.compile(r"\A[1-9][0-9]*[KMGkmg]?\Z")
+_MEMORY_RE = re.compile(r"\A[1-9][0-9]*[MGmg]?\Z")
+_MOUNT_POINT_RE = re.compile(r"\A/[^\x00\r\n]*\Z")
 
 
 def get_schema_path() -> str:
@@ -50,11 +50,13 @@ class ValidationError(Exception):
 
 
 def validate_with_jsonschema(manifest: Any) -> None:
-    """Validate raw manifest directly against spec/kurogane.schema.json via jsonschema if installed."""
+    """Validate raw manifest directly against spec/kurogane.schema.json via jsonschema."""
     try:
         import jsonschema  # type: ignore[import-untyped]
-    except ImportError:
-        return
+    except ImportError as exc:
+        raise ValidationError(
+            "strict_jsonschema=True requires the 'jsonschema' package to be installed"
+        ) from exc
     schema_def = load_schema()
     try:
         jsonschema.validate(instance=manifest, schema=schema_def)

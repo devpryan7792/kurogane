@@ -155,8 +155,15 @@ pub fn run_standalone_reactor(
         std::fs::create_dir_all(parent).unwrap_or_default();
     }
 
-    if proxy_path.exists() {
-        let _ = std::fs::remove_file(proxy_path);
+    if let Ok(meta) = std::fs::symlink_metadata(proxy_path) {
+        use std::os::unix::fs::FileTypeExt;
+        if !meta.file_type().is_socket() {
+            return Err(KuroganeError::WaylandProxyError(
+                "Refusing to remove non-socket path at proxy socket location",
+            ));
+        }
+        std::fs::remove_file(proxy_path)
+            .map_err(|_| KuroganeError::WaylandProxyError("Failed to remove stale proxy socket"))?;
     }
 
     let listener = UnixListener::bind(proxy_path)
@@ -198,7 +205,16 @@ pub fn run_standalone_reactor(
         let _ = epoll.modify(b_fd, &mut ev);
     };
 
-    while let Ok(n) = epoll.wait(&mut events, EpollTimeout::NONE) {
+    loop {
+        let n = match epoll.wait(&mut events, EpollTimeout::NONE) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => {
+                return Err(KuroganeError::WaylandProxyError(
+                    "Proxy epoll_wait failed unexpectedly",
+                ));
+            }
+        };
         let mut dead_sessions = [0u32; 32];
         let mut dead_count = 0usize;
         let mut mark_dead = |sid: u32| {
@@ -368,8 +384,6 @@ pub fn run_standalone_reactor(
             }
         }
     }
-
-    Ok(())
 }
 
 /// Starts the Wayland Switchboard Proxy (spawns single background worker for test/in-process callers).
@@ -445,7 +459,12 @@ pub fn handle_client_epoll_with_policy(
     }
 
     let mut events = [EpollEvent::empty(); 8];
-    while let Ok(n) = epoll.wait(&mut events, EpollTimeout::NONE) {
+    loop {
+        let n = match epoll.wait(&mut events, EpollTimeout::NONE) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        };
         for ev in events.iter().take(n) {
             let token = ev.data();
             if token == 1 {

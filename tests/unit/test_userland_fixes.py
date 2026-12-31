@@ -209,3 +209,50 @@ def test_runner_prefers_kurogane_rootfs_boot_over_host_boot(tmp_path):
         k, i = runner.find_kernel_and_initramfs()
     assert k == "/var/lib/kurogane/rootfs/boot/vmlinuz-linux"
     assert i == "/var/lib/kurogane/rootfs/boot/initramfs-linux.img"
+
+
+def test_tar_validator_rejects_fifo_suid_and_delimiter_spoof(tmp_path):
+    import io
+    import tarfile
+    from kurogane import builder
+
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    def make_tar(name, customize):
+        path = tmp_path / name
+        with tarfile.open(path, "w") as tf:
+            customize(tf)
+        return str(path)
+
+    # FIFO rejected
+    fifo_tar = make_tar(
+        "fifo.tar",
+        lambda tf: tf.addfile(
+            (lambda ti: (setattr(ti, "type", tarfile.FIFOTYPE), ti)[1])(tarfile.TarInfo("usr/pipe"))
+        ),
+    )
+    with pytest.raises(ValueError, match="FIFO|Special"):
+        builder._validate_archive_members(fifo_tar, str(dest))
+
+    # SUID bit rejected
+    def add_suid(tf):
+        ti = tarfile.TarInfo("usr/bin/helper")
+        ti.mode = 0o4755
+        ti.size = 1
+        tf.addfile(ti, io.BytesIO(b"x"))
+
+    suid_tar = make_tar("suid.tar", add_suid)
+    with pytest.raises(ValueError, match="SUID"):
+        builder._validate_archive_members(suid_tar, str(dest))
+
+    # Hardlink with " link to " delimiter spoofing traversal rejected
+    def add_hardlink_escape(tf):
+        ti = tarfile.TarInfo("usr/foo link to bar")
+        ti.type = tarfile.LNKTYPE
+        ti.linkname = "../../etc/hosts"
+        tf.addfile(ti)
+
+    hl_tar = make_tar("hl.tar", add_hardlink_escape)
+    with pytest.raises(ValueError, match="hardlink"):
+        builder._validate_archive_members(hl_tar, str(dest))

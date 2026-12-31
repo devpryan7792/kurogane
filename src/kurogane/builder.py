@@ -47,85 +47,89 @@ def _tar_decompress_flags(archive_path: str) -> List[str]:
 def _validate_archive_members(archive_path: str, dest_dir: str) -> None:
     """
     Validate all tar archive entries against path traversal, absolute paths,
-    and link escapes before extracting into dest_dir.
+    special files, SUID/SGID modes, and link escapes using Python's tarfile
+    parser (avoiding fragile text splitting on `tar -tvf` output).
     """
-    flags = _tar_decompress_flags(archive_path)
-    list_cmd = ["tar", *flags, "-tvf", archive_path]
-    res = subprocess.run(list_cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
-        raise RuntimeError(f"Failed inspecting archive '{archive_path}': {detail}")
+    import tarfile
 
     dest_real = os.path.realpath(dest_dir)
     symlink_paths: set[str] = set()
 
-    for raw_line in res.stdout.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        # Parse GNU tar -tvf format: perms owner/group size date time path [-> target]
-        parts = line.split(None, 5)
-        if len(parts) < 6:
-            raise ValueError(f"Unrecognized tar listing entry in '{archive_path}': {line!r}")
-        perms = parts[0]
-        entry_rest = parts[5]
+    try:
+        tf = tarfile.open(archive_path, mode="r:*")
+    except (tarfile.TarError, OSError) as exc:
+        raise RuntimeError(f"Failed inspecting archive '{archive_path}': {exc}") from exc
 
-        link_target: Optional[str] = None
-        if perms.startswith("l") and " -> " in entry_rest:
-            member_path, link_target = entry_rest.split(" -> ", 1)
-        elif perms.startswith("h") and " link to " in entry_rest:
-            member_path, link_target = entry_rest.split(" link to ", 1)
-        else:
-            member_path = entry_rest
+    with tf:
+        for member in tf.getmembers():
+            member_path = member.name
+            if not member_path:
+                continue
 
-        # Normalize leading "./"
-        rel_path = member_path
-        while rel_path.startswith("./"):
-            rel_path = rel_path[2:]
+            # Normalize leading "./"
+            rel_path = member_path
+            while rel_path.startswith("./"):
+                rel_path = rel_path[2:]
 
-        if rel_path.startswith("/") or "\x00" in rel_path:
-            raise ValueError(f"Unsafe absolute or NUL path in archive '{archive_path}': {member_path!r}")
-
-        path_parts = [p for p in rel_path.split("/") if p and p != "."]
-        if any(p == ".." for p in path_parts):
-            raise ValueError(f"Path traversal ('..') rejected in archive '{archive_path}': {member_path!r}")
-
-        # Ensure we do not write through an earlier symlink directory inside the archive
-        for depth in range(1, len(path_parts)):
-            prefix = "/".join(path_parts[:depth])
-            if prefix in symlink_paths:
+            if rel_path.startswith("/") or "\x00" in rel_path:
                 raise ValueError(
-                    f"Archive '{archive_path}' contains entry '{member_path}' beneath symlink '{prefix}'"
+                    f"Unsafe absolute or NUL path in archive '{archive_path}': {member_path!r}"
                 )
 
-        if path_parts:
-            normalized_rel = "/".join(path_parts)
-            joined = os.path.normpath(os.path.join(dest_real, normalized_rel))
-            if joined != dest_real and not joined.startswith(dest_real + os.sep):
-                raise ValueError(f"Archive entry escapes staging directory: {member_path!r}")
+            path_parts = [p for p in rel_path.split("/") if p and p != "."]
+            if any(p == ".." for p in path_parts):
+                raise ValueError(
+                    f"Path traversal ('..') rejected in archive '{archive_path}': {member_path!r}"
+                )
 
-            if perms.startswith("h") and link_target is not None:
-                lt = link_target
-                while lt.startswith("./"):
-                    lt = lt[2:]
-                if lt.startswith("/") or ".." in lt.split("/"):
+            # Reject special files (devices, FIFOs) and SUID/SGID binaries.
+            if member.isdev() or member.isfifo():
+                raise ValueError(
+                    f"Special file (device/FIFO) rejected in archive '{archive_path}': {member_path!r}"
+                )
+            if member.mode & 0o6000:
+                raise ValueError(
+                    f"SUID/SGID mode ({oct(member.mode)}) rejected in archive '{archive_path}': {member_path!r}"
+                )
+
+            # Ensure we do not write through an earlier symlink directory inside the archive
+            for depth in range(1, len(path_parts)):
+                prefix = "/".join(path_parts[:depth])
+                if prefix in symlink_paths:
                     raise ValueError(
-                        f"Unsafe hardlink target rejected in archive '{archive_path}': {member_path!r} -> {link_target!r}"
+                        f"Archive '{archive_path}' contains entry '{member_path}' beneath symlink '{prefix}'"
                     )
-            elif perms.startswith("l") and link_target is not None:
-                symlink_paths.add(normalized_rel)
-                if not link_target.startswith("/"):
-                    parent_rel = os.path.dirname(normalized_rel)
-                    resolved_target = os.path.normpath(os.path.join(dest_real, parent_rel, link_target))
-                    if resolved_target != dest_real and not resolved_target.startswith(dest_real + os.sep):
+
+            if path_parts:
+                normalized_rel = "/".join(path_parts)
+                joined = os.path.normpath(os.path.join(dest_real, normalized_rel))
+                if joined != dest_real and not joined.startswith(dest_real + os.sep):
+                    raise ValueError(f"Archive entry escapes staging directory: {member_path!r}")
+
+                if member.islnk():
+                    lt = member.linkname
+                    while lt.startswith("./"):
+                        lt = lt[2:]
+                    if "\x00" in lt or lt.startswith("/") or ".." in lt.split("/"):
                         raise ValueError(
-                            f"Symlink target escapes staging directory in '{archive_path}': "
-                            f"{member_path!r} -> {link_target!r}"
+                            f"Unsafe hardlink target rejected in archive '{archive_path}': "
+                            f"{member_path!r} -> {member.linkname!r}"
                         )
-            elif perms.startswith(("b", "c")):
-                raise ValueError(
-                    f"Device node rejected in unprivileged archive extraction '{archive_path}': {member_path!r}"
-                )
+                elif member.issym():
+                    symlink_paths.add(normalized_rel)
+                    lt = member.linkname
+                    if "\x00" in lt:
+                        raise ValueError(
+                            f"NUL byte in symlink target rejected in '{archive_path}': {member_path!r}"
+                        )
+                    if not lt.startswith("/"):
+                        parent_rel = os.path.dirname(normalized_rel)
+                        resolved_target = os.path.normpath(os.path.join(dest_real, parent_rel, lt))
+                        if resolved_target != dest_real and not resolved_target.startswith(dest_real + os.sep):
+                            raise ValueError(
+                                f"Symlink target escapes staging directory in '{archive_path}': "
+                                f"{member_path!r} -> {lt!r}"
+                            )
 
 
 def _extract_tar_archive_safely(archive_path: str, dest_dir: str) -> None:
@@ -445,7 +449,7 @@ def build_appliance(
     try:
         extract_cmd = ["fsck.erofs", f"--extract={staging_dir}", base_img]
         res = subprocess.run(extract_cmd, capture_output=True, text=True)
-        if res.returncode != 0 and not os.path.exists(os.path.join(staging_dir, "usr")):
+        if res.returncode != 0:
             raise RuntimeError(f"Base extraction failed: {res.stderr.strip()}")
 
         subprocess.run(["chmod", "-R", "u+w", staging_dir], check=True)
@@ -498,7 +502,8 @@ def build_appliance(
             os.makedirs(labwc_cfg_dir, exist_ok=True)
             autostart_lines = ["#!/bin/sh"]
             if display_entry not in ("/usr/bin/labwc", "/usr/bin/workstation-session"):
-                quoted_entry = " ".join([display_entry, *args])
+                import shlex
+                quoted_entry = " ".join(shlex.quote(tok) for tok in [display_entry, *args])
                 autostart_lines.append(f"{quoted_entry} &")
             else:
                 if os.path.exists(os.path.join(staging_dir, "usr", "bin", "foot")) or "foot" in packages:

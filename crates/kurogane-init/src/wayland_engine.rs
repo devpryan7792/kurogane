@@ -1275,39 +1275,41 @@ impl ClientSession {
             }
             // 2. Client binds global on wl_registry: wl_registry.bind (opcode 0)
             else if self.registry_ids.contains(&frame.object_id) && frame.opcode == 0 {
-                if let Some((name, iface_str, _version, new_id)) =
+                let Some((name, iface_str, _version, new_id)) =
                     parse_registry_bind_payload(&frame.data)
-                {
-                    if new_id == 0 || new_id == 1 {
-                        return Err(Errno::EPROTO);
-                    }
-                    // If name is suppressed or interface is blacklisted: censor and drop!
-                    if self.suppressed_global_names.contains(&name)
-                        || is_blacklisted_interface(iface_str)
-                    {
-                        println!(
-                            "\x1b[1;33m[kurogane-proxy]\x1b[0m BLOCKED adversarial wl_registry.bind: '{}' (name: {}, new_id: {})",
-                            iface_str, name, new_id
-                        );
-                        self.insert_new_object(new_id, WaylandInterface::Censored)?;
-                        continue; // Drop the bind frame! Never reaches the compositor!
-                    }
-
-                    let iface = match iface_str {
-                        "wl_compositor" => WaylandInterface::Compositor,
-                        "wl_subcompositor" => WaylandInterface::Subcompositor,
-                        "wl_shm" => WaylandInterface::Shm,
-                        "wl_seat" => WaylandInterface::Seat,
-                        "wl_data_device_manager" => WaylandInterface::DataDeviceManager,
-                        "zwp_linux_dmabuf_v1" => WaylandInterface::LinuxDmabuf,
-                        "wp_linux_drm_syncobj_manager_v1" => WaylandInterface::LinuxDrmSyncobj,
-                        "zwlr_export_dmabuf_manager_v1" => WaylandInterface::WlrExportDmabuf,
-                        "zwlr_screencopy_manager_v1" => WaylandInterface::WlrScreencopy,
-                        "xdg_wm_base" => WaylandInterface::XdgWmBase,
-                        _ => WaylandInterface::Unknown,
-                    };
-                    self.insert_new_object(new_id, iface)?;
+                else {
+                    // Fail closed: malformed or non-UTF-8 bind payload must never reach compositor.
+                    return Err(Errno::EPROTO);
+                };
+                if new_id == 0 || new_id == 1 {
+                    return Err(Errno::EPROTO);
                 }
+                // If name is suppressed or interface is blacklisted: censor and drop!
+                if self.suppressed_global_names.contains(&name)
+                    || is_blacklisted_interface(iface_str)
+                {
+                    println!(
+                        "\x1b[1;33m[kurogane-proxy]\x1b[0m BLOCKED adversarial wl_registry.bind: '{}' (name: {}, new_id: {})",
+                        iface_str, name, new_id
+                    );
+                    self.insert_new_object(new_id, WaylandInterface::Censored)?;
+                    continue; // Drop the bind frame! Never reaches the compositor!
+                }
+
+                let iface = match iface_str {
+                    "wl_compositor" => WaylandInterface::Compositor,
+                    "wl_subcompositor" => WaylandInterface::Subcompositor,
+                    "wl_shm" => WaylandInterface::Shm,
+                    "wl_seat" => WaylandInterface::Seat,
+                    "wl_data_device_manager" => WaylandInterface::DataDeviceManager,
+                    "zwp_linux_dmabuf_v1" => WaylandInterface::LinuxDmabuf,
+                    "wp_linux_drm_syncobj_manager_v1" => WaylandInterface::LinuxDrmSyncobj,
+                    "zwlr_export_dmabuf_manager_v1" => WaylandInterface::WlrExportDmabuf,
+                    "zwlr_screencopy_manager_v1" => WaylandInterface::WlrScreencopy,
+                    "xdg_wm_base" => WaylandInterface::XdgWmBase,
+                    _ => WaylandInterface::Unknown,
+                };
+                self.insert_new_object(new_id, iface)?;
             }
             // 3. Sub-constructors and destructors from known interfaces
             else if let Some(parent_iface) = self.object_interfaces.get(frame.object_id) {

@@ -5,6 +5,8 @@ build() {
     add_module 'erofs'
     add_module 'loop'
     add_module 'ext4'
+    add_module '9p'
+    add_module '9pnet_virtio'
     add_module 'virtio_blk'
     add_module 'virtio_pci'
     add_binary 'blkid'
@@ -12,6 +14,8 @@ build() {
     PARENT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
     if [[ -f "${PARENT_DIR}/hub_loader.sh" ]]; then
         HUB_LOADER="${PARENT_DIR}/hub_loader.sh"
+    elif [[ -f "${SCRIPT_DIR}/../hub_loader.sh" ]]; then
+        HUB_LOADER="${SCRIPT_DIR}/../hub_loader.sh"
     elif [[ -f "${PARENT_DIR}/kurogane/hub_loader.sh" ]]; then
         HUB_LOADER="${PARENT_DIR}/kurogane/hub_loader.sh"
     else

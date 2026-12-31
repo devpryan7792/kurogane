@@ -610,6 +610,16 @@ pub fn execution() -> Result<ShutdownAction, KuroganeError> {
     std::env::set_var("XDG_DATA_HOME", "/data/.local/share");
 
     for (k, v) in &config.env {
+        if matches!(
+            k.as_str(),
+            "LD_PRELOAD" | "LD_LIBRARY_PATH" | "LD_AUDIT" | "PATH" | "XDG_RUNTIME_DIR" | "HOME"
+        ) {
+            eprintln!(
+                "[kurogane-init] Ignoring disallowed recipe env override: {}",
+                k
+            );
+            continue;
+        }
         std::env::set_var(k, v);
     }
 
@@ -1064,22 +1074,32 @@ fn main() {
         let proxy_sock = &args[2];
         let comp_sock = &args[3];
         let mut seal_policy = BufferSealPolicy::AutoApplySeals;
-        if args.len() >= 6 && args[4] == "--seals" {
-            seal_policy = match args[5].as_str() {
-                "enforce" => BufferSealPolicy::RejectUnsealed,
-                "auto" => BufferSealPolicy::AutoApplySeals,
-                other => {
-                    eprintln!("[kurogane-init] Invalid --seals value: {}", other);
-                    std::process::exit(2);
-                }
-            };
+        if args.len() > 4 {
+            if args.len() == 6 && args[4] == "--seals" {
+                seal_policy = match args[5].as_str() {
+                    "enforce" => BufferSealPolicy::RejectUnsealed,
+                    "auto" => BufferSealPolicy::AutoApplySeals,
+                    other => {
+                        eprintln!("[kurogane-init] Invalid --seals value: {}", other);
+                        std::process::exit(2);
+                    }
+                };
+            } else {
+                eprintln!(
+                    "[kurogane-init] Invalid arguments to --proxy: {:?}",
+                    &args[4..]
+                );
+                std::process::exit(2);
+            }
         }
         println!(
             "\x1b[1;32m[kurogane-init]\x1b[0m Running Wayland proxy mode (single-threaded reactor, seals={:?}): {} -> {}",
             seal_policy, proxy_sock, comp_sock
         );
-        wayland_proxy::run_standalone_reactor(proxy_sock, comp_sock, seal_policy)
-            .expect("start proxy reactor");
+        if let Err(e) = wayland_proxy::run_standalone_reactor(proxy_sock, comp_sock, seal_policy) {
+            eprintln!("[kurogane-init] Proxy reactor failed: {:?}", e);
+            std::process::exit(1);
+        }
         std::process::exit(0);
     }
 

@@ -351,6 +351,10 @@ def ensure_initramfs_hub(build_dir: str, repo_root: str) -> str:
             os.path.join(repo_root, "src", "kurogane", "initcpio", "hooks", "cartilage_hub"),
             os.path.join(hookdir, "hooks", "cartilage_hub"),
         )
+        shutil.copy2(
+            os.path.join(repo_root, "src", "kurogane", "hub_loader.sh"),
+            os.path.join(hookdir, "hub_loader.sh"),
+        )
 
         conf_file = os.path.join(build_dir, "mkinitcpio-hub.conf")
         if not os.path.isfile(conf_file):

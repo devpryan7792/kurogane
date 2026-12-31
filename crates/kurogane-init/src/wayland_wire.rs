@@ -158,6 +158,10 @@ pub const BLACKLISTED_INTERFACES: &[&str] = &[
     "wlr_export_dmabuf_manager_v1",
     "zwlr_foreign_toplevel_manager_v1",
     "zwlr_foreign_toplevel_handle_v1",
+    "ext_image_copy_capture_manager_v1",
+    "zwlr_virtual_pointer_manager_v1",
+    "zwlr_input_inhibit_manager_v1",
+    "ext_session_lock_manager_v1",
 ];
 
 /// Checks if an advertised interface name is in the security blacklist.
@@ -168,7 +172,8 @@ pub fn is_blacklisted_interface(interface: &str) -> bool {
 /// Extracts a 32-bit aligned string argument from a Wayland payload.
 /// Format: [u32 length including \0][bytes][padding to 4-byte boundary].
 pub fn parse_wayland_string(payload: &[u8], offset: usize) -> Option<(&str, usize)> {
-    if payload.len() < offset + 4 {
+    let header_end = offset.checked_add(4)?;
+    if payload.len() < header_end {
         return None;
     }
 
@@ -260,6 +265,12 @@ impl<'a> RegistryGlobal<'a> {
         if out.len() < total_size {
             return Err(KuroganeError::WaylandProxyError(
                 "Buffer too small for global message",
+            ));
+        }
+
+        if total_size > u16::MAX as usize {
+            return Err(KuroganeError::WaylandProxyError(
+                "Global message exceeds Wayland u16 frame length limit",
             ));
         }
 
@@ -557,7 +568,27 @@ pub fn inspect_and_enforce_fd(
             is_sealed: has_required_seals,
         })
     } else {
-        // Not a sealed memfd (could be a dmabuf, eventfd, or pipe)
+        // Not a sealable memfd: inspect file type via fstat so persistent regular
+        // files (ext4/btrfs -> compositor SIGBUS) and FIFOs cannot bypass seal checks.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            if policy != BufferSealPolicy::Disabled {
+                return Err(KuroganeError::MemfdSealError(
+                    "Failed to fstat non-memfd file descriptor",
+                ));
+            }
+        } else {
+            let mode = st.st_mode & libc::S_IFMT;
+            let disallowed = matches!(
+                mode,
+                libc::S_IFREG | libc::S_IFIFO | libc::S_IFBLK | libc::S_IFDIR
+            );
+            if disallowed && policy != BufferSealPolicy::Disabled {
+                return Err(KuroganeError::MemfdSealError(
+                    "Rejected non-memfd regular file, FIFO, directory, or block device under seal policy",
+                ));
+            }
+        }
         Ok(FdSecurityReport {
             fd,
             fd_type: FdType::Other,
@@ -962,5 +993,51 @@ mod tests {
         assert_eq!(parsed.interface, "abc");
         assert_eq!(parsed.version, 3);
         assert!(RegistryGlobal::parse(&out[8..n - 1]).is_none());
+    }
+
+    #[test]
+    fn test_step2_wire_and_fd_security_regressions() {
+        // Overflow-safe offset handling
+        assert_eq!(parse_wayland_string(b"1234", usize::MAX), None);
+        assert_eq!(parse_wayland_string(b"1234", usize::MAX - 2), None);
+
+        // Newly blacklisted capture / virtual-input / lock interfaces
+        assert!(is_blacklisted_interface(
+            "ext_image_copy_capture_manager_v1"
+        ));
+        assert!(is_blacklisted_interface("zwlr_virtual_pointer_manager_v1"));
+        assert!(is_blacklisted_interface("zwlr_input_inhibit_manager_v1"));
+        assert!(is_blacklisted_interface("ext_session_lock_manager_v1"));
+
+        // RegistryGlobal::serialize_message rejects > u16::MAX instead of truncating
+        let big_iface = "a".repeat(u16::MAX as usize);
+        let mut big_buf = vec![0u8; u16::MAX as usize + 64];
+        assert!(RegistryGlobal::serialize_message(2, 1, &big_iface, 1, &mut big_buf).is_err());
+
+        // inspect_and_enforce_fd rejects persistent regular files under RejectUnsealed
+        let tmp_path = std::env::temp_dir().join(format!("kurogane_fd_reg_{}", std::process::id()));
+        std::fs::write(&tmp_path, b"data").unwrap();
+        let file = std::fs::File::open(&tmp_path).unwrap();
+        use std::os::unix::io::AsRawFd;
+        assert!(
+            inspect_and_enforce_fd(file.as_raw_fd(), BufferSealPolicy::RejectUnsealed).is_err()
+        );
+        assert!(
+            inspect_and_enforce_fd(file.as_raw_fd(), BufferSealPolicy::AutoApplySeals).is_err()
+        );
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // run_standalone_reactor refuses to unlink an existing regular file
+        let victim = std::env::temp_dir().join(format!("kurogane_victim_{}", std::process::id()));
+        std::fs::write(&victim, b"preserve").unwrap();
+        let res = crate::wayland_proxy::run_standalone_reactor(
+            victim.to_str().unwrap(),
+            "/tmp/nonexistent_comp.sock",
+            BufferSealPolicy::RejectUnsealed,
+        );
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve");
+        let _ = std::fs::remove_file(&victim);
     }
 }
