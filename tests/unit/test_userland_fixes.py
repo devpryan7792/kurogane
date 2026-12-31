@@ -44,6 +44,7 @@ def test_builder_find_base_image_resolves_symlink_before_mkfs(tmp_path):
 
     def fake_run(cmd, **_kwargs):
         called["cmd"] = cmd
+        open(cmd[3], "wb").close()
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     real_isfile = builder.os.path.isfile

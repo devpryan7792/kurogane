@@ -371,17 +371,26 @@ def find_base_image(engine: str, build_dir: str, requested_base: Optional[str] =
         real_r = os.path.realpath(r)
         if os.path.isdir(real_r) and os.path.isfile(os.path.join(real_r, "boot", "vmlinuz-linux")):
             base_target = os.path.join(build_dir, f"cartridge_base_{engine}.img")
+            tmp_target = f"{base_target}.tmp.{os.getpid()}"
             print(f"[kurogane build] Pre-built base cartridge missing, but base rootfs detected at {real_r}.")
             print(f"[kurogane build] Auto-compiling initial base cartridge: {base_target}...")
             os.makedirs(build_dir, exist_ok=True)
-            res = subprocess.run(
-                ["mkfs.erofs", "--all-root", "-zlz4hc,12", base_target, real_r],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0:
-                detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
-                raise RuntimeError(f"mkfs.erofs failed compiling base rootfs '{real_r}': {detail}")
+            try:
+                res = subprocess.run(
+                    ["mkfs.erofs", "--all-root", "-zlz4hc,12", tmp_target, real_r],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+                    raise RuntimeError(f"mkfs.erofs failed compiling base rootfs '{real_r}': {detail}")
+                os.replace(tmp_target, base_target)
+            finally:
+                if os.path.exists(tmp_target):
+                    try:
+                        os.unlink(tmp_target)
+                    except OSError:
+                        pass
             return base_target
 
     raise FileNotFoundError(
