@@ -19,12 +19,22 @@ if ! command -v cargo-mutants >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "[INFO] Running cargo-mutants on critical modules..."
+echo "[INFO] Running cargo-mutants across all kurogane-init modules..."
 cargo mutants \
-    --file src/wayland_wire.rs \
-    --file src/storage.rs \
+    --file src/lib.rs \
+    --file src/main.rs \
+    --file src/event_loop.rs \
+    --file src/signals.rs \
+    --file src/timer.rs \
     --file src/sandbox.rs \
     --file src/seccomp.rs \
+    --file src/wayland_wire.rs \
+    --file src/wayland_engine.rs \
+    --file src/wayland_proxy.rs \
+    --file src/storage.rs \
+    --file src/hardware.rs \
+    --file src/input.rs \
+    --file src/tracing.rs \
     --baseline=skip
 
 echo "================================================================="

@@ -91,6 +91,12 @@ def run_filter_test():
         # 4. Accept connection on Compositor
         comp_conn, _ = comp_server.accept()
 
+        # Real Wayland handshake: client sends wl_display.get_registry (obj 1, op 1, new_id=2)
+        get_registry = struct.pack("<IHHI", 1, 1, 12, 2)
+        client.sendall(get_registry)
+        req = comp_conn.recv(12)
+        assert req == get_registry, f"Expected get_registry forwarded, got {req!r}"
+
         # Compositor announces 4 globals: 2 authorized, 2 restricted
         globals_to_announce = [
             (1, "wl_compositor", 4),
@@ -102,10 +108,24 @@ def run_filter_test():
         stream_data = b""
         for name, iface, ver in globals_to_announce:
             stream_data += serialize_registry_global(object_id=2, name=name, interface=iface, version=ver)
+        # Also emit global_remove for suppressed global name 2 (must be censored!)
+        stream_data += struct.pack("<IHHI", 2, 1, 12, 2)
 
         comp_conn.sendall(stream_data)
 
-        # 5. Client reads sanitized stream
+        # 5. Client attempts adversarial wl_registry.bind on blacklisted interface (must be dropped)
+        bad_iface = serialize_wayland_string("wlr_screencopy_v1")
+        bad_bind_payload = struct.pack("<I", 2) + bad_iface + struct.pack("<II", 1, 50)
+        bad_bind = struct.pack("<IHH", 2, 0, 8 + len(bad_bind_payload)) + bad_bind_payload
+        client.sendall(bad_bind)
+        comp_conn.settimeout(0.15)
+        try:
+            leaked = comp_conn.recv(1024)
+            assert not leaked, f"LEAK DETECTED: blacklisted bind reached compositor: {leaked!r}"
+        except socket.timeout:
+            pass
+
+        # 6. Client reads sanitized stream
         client.settimeout(0.3)
         received_data = b""
         while True:
@@ -126,18 +146,20 @@ def run_filter_test():
         proxy_proc.terminate()
         proxy_proc.wait(timeout=1.0)
 
-        # 6. Parse messages received by client
+        # 7. Parse messages received by client
         messages = parse_wayland_messages(received_data)
         received_interfaces = []
         for obj_id, opcode, payload in messages:
             if opcode == 0:  # global
                 iface = parse_registry_global_interface(payload)
                 received_interfaces.append(iface)
+            elif opcode == 1:
+                removed_name = struct.unpack_from("<I", payload, 0)[0]
+                assert removed_name != 2, "LEAK DETECTED: global_remove for censored name 2 leaked!"
 
         print(f"Compositor Announced: {['wl_compositor', 'wlr_screencopy_v1', 'zwp_virtual_keyboard_v1', 'wl_shm']}")
         print(f"Client Received:     {received_interfaces}")
 
-        # Verification checks
         assert "wl_compositor" in received_interfaces, "Missing authorized global wl_compositor"
         assert "wl_shm" in received_interfaces, "Missing authorized global wl_shm"
         assert "wlr_screencopy_v1" not in received_interfaces, "LEAK DETECTED: wlr_screencopy_v1 was not censored!"
@@ -147,6 +169,11 @@ def run_filter_test():
         print("[PASS] Active Wayland Capability Stripping Verified! Zero leaks detected.")
         print("=" * 65)
         return 0
+
+
+def test_wayland_filter_wire():
+    assert run_filter_test() == 0
+
 
 if __name__ == "__main__":
     sys.exit(run_filter_test())

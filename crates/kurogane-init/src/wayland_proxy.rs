@@ -1,6 +1,4 @@
-use crate::wayland_wire::{
-    is_blacklisted_interface, AncillaryFdBuffer, RegistryGlobal, WireStreamBuffer,
-};
+use crate::wayland_wire::AncillaryFdBuffer;
 use crate::{BufferSealPolicy, KuroganeError};
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 use nix::sys::socket::{recvmsg, sendmsg, ControlMessage, ControlMessageOwned, MsgFlags};
@@ -28,7 +26,9 @@ pub fn relay_packet(
     relay_packet_with_policy(src, dst, buf, ancillary, BufferSealPolicy::AutoApplySeals)
 }
 
-/// Forwards data between non-blocking sockets while inspecting and enforcing buffer seal policy on SCM_RIGHTS file descriptors.
+/// Forwards data between non-blocking sockets while inspecting and enforcing buffer seal policy
+/// on SCM_RIGHTS file descriptors. Validates `MSG_CTRUNC`, closes all FDs on error/EOF/completion,
+/// and finishes partial writes synchronously (returning `Err` on unrecoverable send error).
 pub fn relay_packet_with_policy(
     src: RawFd,
     dst: RawFd,
@@ -51,42 +51,95 @@ pub fn relay_packet_with_policy(
             Err(_) => return Err(KuroganeError::WaylandProxyError("Socket recvmsg error")),
         };
 
+        let ctrunc = msg.flags.contains(MsgFlags::MSG_CTRUNC);
         num_bytes = msg.bytes;
 
-        // Extract and inspect any received file descriptors (e.g. wl_shm pool or dmabuf)
+        // Collect all received descriptors first so an error closes the entire batch cleanly.
+        let mut batch_err: Option<KuroganeError> = None;
         if let Ok(cmsgs) = msg.cmsgs() {
             for cmsg in cmsgs {
                 if let ControlMessageOwned::ScmRights(fds) = cmsg {
                     for fd in fds {
-                        // Enforce memory buffer seal policy
-                        let _ = crate::wayland_wire::inspect_and_enforce_fd(fd, seal_policy)?;
-                        let _ = ancillary.push(fd);
+                        if ancillary.push(fd).is_err() {
+                            unsafe { libc::close(fd) };
+                            batch_err = Some(KuroganeError::WaylandProxyError(
+                                "Ancillary FD buffer overflow",
+                            ));
+                        }
                     }
                 }
             }
         }
-    }
 
-    if num_bytes == 0 {
-        return Ok(RelayStatus::Eof);
-    }
-
-    // Forward payload and FDs to destination
-    let out_iov = [IoSlice::new(&buf[..num_bytes])];
-    let send_res = if ancillary.is_empty() {
-        sendmsg::<()>(dst, &out_iov, &[], MsgFlags::empty(), None)
-    } else {
-        let cmsg = [ControlMessage::ScmRights(ancillary.as_slice())];
-        sendmsg::<()>(dst, &out_iov, &cmsg, MsgFlags::empty(), None)
-    };
-
-    match send_res {
-        Ok(_) => Ok(RelayStatus::Forwarded(num_bytes)),
-        Err(e) if e == nix::errno::Errno::EAGAIN || e == nix::errno::Errno::EWOULDBLOCK => {
-            Ok(RelayStatus::WouldBlock)
+        if ctrunc {
+            ancillary.clear();
+            return Err(KuroganeError::WaylandProxyError(
+                "Truncated SCM_RIGHTS ancillary message (MSG_CTRUNC)",
+            ));
         }
-        Err(_) => Err(KuroganeError::WaylandProxyError("Socket sendmsg error")),
+        if let Some(err) = batch_err {
+            ancillary.clear();
+            return Err(err);
+        }
+
+        if num_bytes == 0 {
+            ancillary.clear();
+            return Ok(RelayStatus::Eof);
+        }
+
+        for &fd in ancillary.as_slice() {
+            if let Err(e) = crate::wayland_wire::inspect_and_enforce_fd(fd, seal_policy) {
+                ancillary.clear();
+                return Err(e);
+            }
+        }
     }
+
+    // Forward payload and FDs to destination, completing partial writes without dropping bytes.
+    let mut offset = 0usize;
+    let mut fds_sent = ancillary.is_empty();
+    while offset < num_bytes {
+        let out_iov = [IoSlice::new(&buf[offset..num_bytes])];
+        let send_res = if !fds_sent {
+            let cmsg = [ControlMessage::ScmRights(ancillary.as_slice())];
+            sendmsg::<()>(dst, &out_iov, &cmsg, MsgFlags::empty(), None)
+        } else {
+            sendmsg::<()>(dst, &out_iov, &[], MsgFlags::empty(), None)
+        };
+        match send_res {
+            Ok(0) => {
+                ancillary.clear();
+                return Err(KuroganeError::WaylandProxyError(
+                    "Socket sendmsg wrote 0 bytes",
+                ));
+            }
+            Ok(sent) => {
+                if !fds_sent {
+                    // Kernel duplicated FDs into socket buffer on first byte; close sender copies.
+                    ancillary.clear();
+                    fds_sent = true;
+                }
+                offset += sent;
+            }
+            Err(e) if e == nix::errno::Errno::EAGAIN || e == nix::errno::Errno::EWOULDBLOCK => {
+                if offset == 0 {
+                    ancillary.clear();
+                    return Ok(RelayStatus::WouldBlock);
+                }
+                ancillary.clear();
+                return Err(KuroganeError::WaylandProxyError(
+                    "Partial sendmsg interrupted by EAGAIN",
+                ));
+            }
+            Err(_) => {
+                ancillary.clear();
+                return Err(KuroganeError::WaylandProxyError("Socket sendmsg error"));
+            }
+        }
+    }
+
+    ancillary.clear();
+    Ok(RelayStatus::Forwarded(num_bytes))
 }
 
 /// Runs the Wayland Switchboard Proxy in a single-threaded non-blocking epoll reactor on the current thread,
@@ -145,8 +198,15 @@ pub fn run_standalone_reactor(
         let _ = epoll.modify(b_fd, &mut ev);
     };
 
-    while let Ok(n) = epoll.wait(&mut events, EpollTimeout::from(100u16)) {
-        let mut dead_sessions = Vec::new();
+    while let Ok(n) = epoll.wait(&mut events, EpollTimeout::NONE) {
+        let mut dead_sessions = [0u32; 32];
+        let mut dead_count = 0usize;
+        let mut mark_dead = |sid: u32| {
+            if dead_count < dead_sessions.len() && !dead_sessions[..dead_count].contains(&sid) {
+                dead_sessions[dead_count] = sid;
+                dead_count += 1;
+            }
+        };
 
         for ev in events.iter().take(n) {
             let token = ev.data();
@@ -190,90 +250,118 @@ pub fn run_standalone_reactor(
                         continue;
                     }
 
-                    // Apply any initial queued interest (starts empty).
-                    let _ = sess.step_client_out();
-                    let _ = sess.step_server_out();
+                    if sess.step_client_out().is_err() || sess.step_server_out().is_err() {
+                        let _ = epoll.delete(b_client);
+                        let _ = epoll.delete(b_server);
+                        continue;
+                    }
                     sessions.insert(session_id, sess);
                 }
             } else if (token & FLAG_CLIENT) != 0 {
                 let session_id = (token & 0xffff_ffff) as u32;
+                let mut fatal = false;
                 if let Some(session) = sessions.get_mut(&session_id) {
-                    if ev.events().contains(EpollFlags::EPOLLOUT) {
-                        let _ = session.step_client_out();
+                    if ev.events().contains(EpollFlags::EPOLLOUT)
+                        && session.step_client_out().is_err()
+                    {
+                        fatal = true;
                     }
-                    if ev.events().contains(EpollFlags::EPOLLIN) {
+                    if !fatal && ev.events().contains(EpollFlags::EPOLLIN) {
                         match session.step_client_in() {
                             Ok(true) => {
-                                let _ = session.step_server_out();
+                                if session.step_server_out().is_err() {
+                                    fatal = true;
+                                }
                             }
                             Ok(false) | Err(_) => {
-                                dead_sessions.push(session_id);
+                                fatal = true;
                             }
                         }
                     }
-                    update_interest(
-                        &epoll,
-                        session.client.as_raw_fd(),
-                        FLAG_CLIENT | (session_id as u64),
-                        !session.client_out_queue.is_empty(),
-                    );
-                    update_interest(
-                        &epoll,
-                        session.server.as_raw_fd(),
-                        FLAG_SERVER | (session_id as u64),
-                        !session.server_out_queue.is_empty(),
-                    );
-                    if (ev.events().contains(EpollFlags::EPOLLRDHUP)
-                        || ev.events().contains(EpollFlags::EPOLLHUP)
-                        || ev.events().contains(EpollFlags::EPOLLERR))
-                        && session.client_in_buf.is_empty()
-                        && session.server_out_queue.is_empty()
+                    if !fatal
+                        && (((ev.events().contains(EpollFlags::EPOLLERR)
+                            || ev.events().contains(EpollFlags::EPOLLHUP))
+                            && (session.client_in_buf.is_empty()
+                                || session.server_out_queue.is_empty()))
+                            || (ev.events().contains(EpollFlags::EPOLLRDHUP)
+                                && session.client_in_buf.is_empty()
+                                && session.server_out_queue.is_empty()))
                     {
-                        dead_sessions.push(session_id);
+                        fatal = true;
+                    }
+
+                    if fatal {
+                        mark_dead(session_id);
+                    } else {
+                        update_interest(
+                            &epoll,
+                            session.client.as_raw_fd(),
+                            FLAG_CLIENT | (session_id as u64),
+                            !session.client_out_queue.is_empty(),
+                        );
+                        update_interest(
+                            &epoll,
+                            session.server.as_raw_fd(),
+                            FLAG_SERVER | (session_id as u64),
+                            !session.server_out_queue.is_empty(),
+                        );
                     }
                 }
             } else if (token & FLAG_SERVER) != 0 {
                 let session_id = (token & 0xffff_ffff) as u32;
+                let mut fatal = false;
                 if let Some(session) = sessions.get_mut(&session_id) {
-                    if ev.events().contains(EpollFlags::EPOLLOUT) {
-                        let _ = session.step_server_out();
+                    if ev.events().contains(EpollFlags::EPOLLOUT)
+                        && session.step_server_out().is_err()
+                    {
+                        fatal = true;
                     }
-                    if ev.events().contains(EpollFlags::EPOLLIN) {
+                    if !fatal && ev.events().contains(EpollFlags::EPOLLIN) {
                         match session.step_server_in() {
                             Ok(true) => {
-                                let _ = session.step_client_out();
+                                if session.step_client_out().is_err() {
+                                    fatal = true;
+                                }
                             }
                             Ok(false) | Err(_) => {
-                                dead_sessions.push(session_id);
+                                fatal = true;
                             }
                         }
                     }
-                    update_interest(
-                        &epoll,
-                        session.client.as_raw_fd(),
-                        FLAG_CLIENT | (session_id as u64),
-                        !session.client_out_queue.is_empty(),
-                    );
-                    update_interest(
-                        &epoll,
-                        session.server.as_raw_fd(),
-                        FLAG_SERVER | (session_id as u64),
-                        !session.server_out_queue.is_empty(),
-                    );
-                    if (ev.events().contains(EpollFlags::EPOLLRDHUP)
-                        || ev.events().contains(EpollFlags::EPOLLHUP)
-                        || ev.events().contains(EpollFlags::EPOLLERR))
-                        && session.server_in_buf.is_empty()
-                        && session.client_out_queue.is_empty()
+                    if !fatal
+                        && (((ev.events().contains(EpollFlags::EPOLLERR)
+                            || ev.events().contains(EpollFlags::EPOLLHUP))
+                            && (session.server_in_buf.is_empty()
+                                || session.client_out_queue.is_empty()))
+                            || (ev.events().contains(EpollFlags::EPOLLRDHUP)
+                                && session.server_in_buf.is_empty()
+                                && session.client_out_queue.is_empty()))
                     {
-                        dead_sessions.push(session_id);
+                        fatal = true;
+                    }
+
+                    if fatal {
+                        mark_dead(session_id);
+                    } else {
+                        update_interest(
+                            &epoll,
+                            session.client.as_raw_fd(),
+                            FLAG_CLIENT | (session_id as u64),
+                            !session.client_out_queue.is_empty(),
+                        );
+                        update_interest(
+                            &epoll,
+                            session.server.as_raw_fd(),
+                            FLAG_SERVER | (session_id as u64),
+                            !session.server_out_queue.is_empty(),
+                        );
                     }
                 }
             }
         }
 
         // Clean up disconnected sessions
-        for sid in dead_sessions {
+        for &sid in &dead_sessions[..dead_count] {
             if let Some(s) = sessions.remove(&sid) {
                 let _ = epoll.delete(unsafe { BorrowedFd::borrow_raw(s.client.as_raw_fd()) });
                 let _ = epoll.delete(unsafe { BorrowedFd::borrow_raw(s.server.as_raw_fd()) });
@@ -313,190 +401,144 @@ pub fn handle_client_epoll(client: UnixStream, server: UnixStream) {
     handle_client_epoll_with_policy(client, server, BufferSealPolicy::AutoApplySeals);
 }
 
-/// Handles an active client session using a unified single-threaded epoll reactor with explicit seal policy.
+/// Handles an active client session using the hardened stateful `ClientSession` epoll reactor.
 pub fn handle_client_epoll_with_policy(
     client: UnixStream,
     server: UnixStream,
     seal_policy: BufferSealPolicy,
 ) {
-    let client_fd = client.as_raw_fd();
-    let server_fd = server.as_raw_fd();
-
-    // Set sockets to non-blocking mode
-    let _ = client.set_nonblocking(true);
-    let _ = server.set_nonblocking(true);
+    let mut session = match crate::wayland_engine::ClientSession::new_with_seal_policy(
+        client,
+        server,
+        seal_policy,
+    ) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
 
     let epoll = match Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC) {
         Ok(e) => e,
         Err(_) => return,
     };
 
-    let b_client = unsafe { BorrowedFd::borrow_raw(client_fd) };
-    let b_server = unsafe { BorrowedFd::borrow_raw(server_fd) };
-
-    let ev_client = EpollEvent::new(
-        EpollFlags::EPOLLIN | EpollFlags::EPOLLHUP | EpollFlags::EPOLLRDHUP,
-        1,
-    );
-    let ev_server = EpollEvent::new(
-        EpollFlags::EPOLLIN | EpollFlags::EPOLLHUP | EpollFlags::EPOLLRDHUP,
-        2,
-    );
-
-    let _ = epoll.add(b_client, ev_client);
-    let _ = epoll.add(b_server, ev_server);
-
-    let mut stream_buf = WireStreamBuffer::<8192>::new();
-    let mut raw_buf = [0u8; 4096];
-    let mut ancillary = AncillaryFdBuffer::<32>::new();
+    let base_flags =
+        EpollFlags::EPOLLIN | EpollFlags::EPOLLRDHUP | EpollFlags::EPOLLHUP | EpollFlags::EPOLLERR;
+    let c_fd = session.client.as_raw_fd();
+    let s_fd = session.server.as_raw_fd();
+    if epoll
+        .add(
+            unsafe { BorrowedFd::borrow_raw(c_fd) },
+            EpollEvent::new(base_flags, 1),
+        )
+        .is_err()
+    {
+        return;
+    }
+    if epoll
+        .add(
+            unsafe { BorrowedFd::borrow_raw(s_fd) },
+            EpollEvent::new(base_flags, 2),
+        )
+        .is_err()
+    {
+        return;
+    }
 
     let mut events = [EpollEvent::empty(); 8];
-
-    while let Ok(n) = epoll.wait(&mut events, EpollTimeout::from(5000u16)) {
-        if n == 0 {
-            continue;
-        }
-
+    while let Ok(n) = epoll.wait(&mut events, EpollTimeout::NONE) {
         for ev in events.iter().take(n) {
             let token = ev.data();
-
-            // Client -> Server relay
             if token == 1 {
-                match relay_packet_with_policy(
-                    client_fd,
-                    server_fd,
-                    &mut raw_buf,
-                    &mut ancillary,
-                    seal_policy,
-                ) {
-                    Ok(RelayStatus::Eof) => return,
-                    Ok(RelayStatus::WouldBlock) => {
-                        if ev.events().contains(EpollFlags::EPOLLHUP)
-                            || ev.events().contains(EpollFlags::EPOLLRDHUP)
-                        {
-                            return;
-                        }
-                    }
-                    Ok(RelayStatus::Forwarded(_)) => {}
-                    Err(_) => return,
+                if ev.events().contains(EpollFlags::EPOLLOUT) && session.step_client_out().is_err()
+                {
+                    return;
                 }
-            }
-
-            // Server -> Client relay with continuous registry filtering
-            if token == 2 {
-                let dest = stream_buf.writable_slice_mut();
-                let bytes = {
-                    let mut iov = [IoSliceMut::new(dest)];
-                    let mut cmsg_space = nix::cmsg_space!([RawFd; 8]);
-                    match recvmsg::<()>(
-                        server_fd,
-                        &mut iov,
-                        Some(&mut cmsg_space),
-                        MsgFlags::empty(),
-                    ) {
-                        Ok(m) if m.bytes == 0 => return,
-                        Ok(m) => {
-                            if let Ok(cmsgs) = m.cmsgs() {
-                                for cmsg in cmsgs {
-                                    if let ControlMessageOwned::ScmRights(fds) = cmsg {
-                                        for fd in fds {
-                                            if crate::wayland_wire::inspect_and_enforce_fd(
-                                                fd,
-                                                seal_policy,
-                                            )
-                                            .is_err()
-                                            {
-                                                unsafe { libc::close(fd) };
-                                                return;
-                                            }
-                                            if ancillary.push(fd).is_err() {
-                                                unsafe { libc::close(fd) };
-                                                return;
-                                            }
-                                        }
-                                    }
-                                }
+                if ev.events().contains(EpollFlags::EPOLLIN) {
+                    match session.step_client_in() {
+                        Ok(true) => {
+                            if session.step_server_out().is_err() {
+                                return;
                             }
-                            m.bytes
                         }
-                        Err(e)
-                            if e == nix::errno::Errno::EAGAIN
-                                || e == nix::errno::Errno::EWOULDBLOCK =>
-                        {
-                            0
-                        }
-                        Err(_) => return,
+                        Ok(false) | Err(_) => return,
                     }
-                };
-
-                if bytes > 0 {
-                    stream_buf.commit_write(bytes);
-
-                    while let Some(msg) = stream_buf.next_message() {
-                        let mut forward_msg = true;
-
-                        // Only inspect wl_registry.global (opcode 0 on object 2 in legacy helper).
-                        if msg.header.object_id == 2 && msg.header.opcode == 0 {
-                            if let Some(global) = RegistryGlobal::parse(msg.payload) {
-                                if is_blacklisted_interface(global.interface) {
-                                    println!(
-                                        "\x1b[1;33m[kurogane-proxy]\x1b[0m CENSORED restricted Wayland interface: '{}'",
-                                        global.interface
-                                    );
-                                    forward_msg = false;
-                                }
+                }
+                if (ev.events().contains(EpollFlags::EPOLLHUP)
+                    || ev.events().contains(EpollFlags::EPOLLERR)
+                    || ev.events().contains(EpollFlags::EPOLLRDHUP))
+                    && session.client_in_buf.is_empty()
+                    && session.server_out_queue.is_empty()
+                {
+                    return;
+                }
+            } else if token == 2 {
+                if ev.events().contains(EpollFlags::EPOLLOUT) && session.step_server_out().is_err()
+                {
+                    return;
+                }
+                if ev.events().contains(EpollFlags::EPOLLIN) {
+                    match session.step_server_in() {
+                        Ok(true) => {
+                            if session.step_client_out().is_err() {
+                                return;
                             }
                         }
-
-                        if forward_msg {
-                            let mut hdr_bytes = [0u8; 8];
-                            msg.header.serialize(&mut hdr_bytes);
-                            let out_iov = [IoSlice::new(&hdr_bytes), IoSlice::new(msg.payload)];
-                            if !ancillary.is_empty() {
-                                let cmsg = [ControlMessage::ScmRights(ancillary.as_slice())];
-                                if let Err(e) = sendmsg::<()>(
-                                    client_fd,
-                                    &out_iov,
-                                    &cmsg,
-                                    MsgFlags::empty(),
-                                    None,
-                                ) {
-                                    eprintln!("[proxy] sendmsg error with FDs: {:?}", e);
-                                }
-                                ancillary.clear();
-                            } else if let Err(e) =
-                                sendmsg::<()>(client_fd, &out_iov, &[], MsgFlags::empty(), None)
-                            {
-                                eprintln!("[proxy] sendmsg error: {:?}", e);
-                            }
-                        } else {
-                            // Close any ancillary FDs attached to a censored message.
-                            for &fd in ancillary.as_slice() {
-                                if fd >= 0 {
-                                    unsafe { libc::close(fd) };
-                                }
-                            }
-                            ancillary.clear();
-                        }
+                        Ok(false) | Err(_) => return,
                     }
+                }
+                if (ev.events().contains(EpollFlags::EPOLLHUP)
+                    || ev.events().contains(EpollFlags::EPOLLERR)
+                    || ev.events().contains(EpollFlags::EPOLLRDHUP))
+                    && session.server_in_buf.is_empty()
+                    && session.client_out_queue.is_empty()
+                {
+                    return;
                 }
             }
         }
+
+        let c_flags = if !session.client_out_queue.is_empty() {
+            base_flags | EpollFlags::EPOLLOUT
+        } else {
+            base_flags
+        };
+        let s_flags = if !session.server_out_queue.is_empty() {
+            base_flags | EpollFlags::EPOLLOUT
+        } else {
+            base_flags
+        };
+        let _ = epoll.modify(
+            unsafe { BorrowedFd::borrow_raw(c_fd) },
+            &mut EpollEvent::new(c_flags, 1),
+        );
+        let _ = epoll.modify(
+            unsafe { BorrowedFd::borrow_raw(s_fd) },
+            &mut EpollEvent::new(s_flags, 2),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wayland_wire::WaylandHeader;
+    use crate::wayland_wire::{RegistryGlobal, WaylandHeader};
     use std::io::{Read, Write};
     use std::time::Duration;
+
+    fn wait_for_socket(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            crate::timer::MonotonicTimer::sleep(Duration::from_millis(5));
+        }
+        assert!(path.exists(), "Proxy socket did not appear: {:?}", path);
+    }
 
     #[test]
     fn test_proxy_data_relay() {
         let temp_dir = std::env::temp_dir();
-        let proxy_sock = temp_dir.join("test_kurogane_wayland_proxy.sock");
-        let comp_sock = temp_dir.join("test_kurogane_wayland_comp.sock");
+        let pid = std::process::id();
+        let proxy_sock = temp_dir.join(format!("test_kurogane_wayland_proxy_{}.sock", pid));
+        let comp_sock = temp_dir.join(format!("test_kurogane_wayland_comp_{}.sock", pid));
 
         let _ = std::fs::remove_file(&proxy_sock);
         let _ = std::fs::remove_file(&comp_sock);
@@ -525,7 +567,7 @@ mod tests {
             stream.write_all(&msg).expect("comp write");
         });
 
-        thread::sleep(Duration::from_millis(50));
+        wait_for_socket(&proxy_sock);
 
         let mut client = UnixStream::connect(&proxy_sock).expect("client connect to proxy");
         let mut client_msg = [0u8; 16];
@@ -553,8 +595,9 @@ mod tests {
     #[test]
     fn test_active_registry_global_filtering() {
         let temp_dir = std::env::temp_dir();
-        let proxy_sock = temp_dir.join("test_kurogane_filter_proxy.sock");
-        let comp_sock = temp_dir.join("test_kurogane_filter_comp.sock");
+        let pid = std::process::id();
+        let proxy_sock = temp_dir.join(format!("test_kurogane_filter_proxy_{}.sock", pid));
+        let comp_sock = temp_dir.join(format!("test_kurogane_filter_comp_{}.sock", pid));
 
         let _ = std::fs::remove_file(&proxy_sock);
         let _ = std::fs::remove_file(&comp_sock);
@@ -564,49 +607,44 @@ mod tests {
         start_proxy(proxy_sock.to_str().unwrap(), comp_sock.to_str().unwrap())
             .expect("start filter proxy");
 
-        // Compositor thread: wait for client's get_registry, then emit 2 globals:
-        // wl_compositor (allowed) and wlr_screencopy_v1 (blacklisted)
         let comp_handle = thread::spawn(move || {
             let (mut stream, _) = comp_listener.accept().expect("comp accept");
             let mut req = [0u8; 12];
             stream.read_exact(&mut req).expect("read get_registry");
 
-            // 1. Emit allowed: wl_compositor
             let mut msg1 = [0u8; 48];
             let len1 =
                 RegistryGlobal::serialize_message(2, 1, "wl_compositor", 4, &mut msg1).unwrap();
             stream.write_all(&msg1[..len1]).expect("write msg1");
 
-            // 2. Emit blacklisted: wlr_screencopy_v1
             let mut msg2 = [0u8; 48];
             let len2 =
                 RegistryGlobal::serialize_message(2, 2, "wlr_screencopy_v1", 1, &mut msg2).unwrap();
             stream.write_all(&msg2[..len2]).expect("write msg2");
         });
 
-        thread::sleep(Duration::from_millis(50));
+        wait_for_socket(&proxy_sock);
 
         let mut client = UnixStream::connect(&proxy_sock).expect("client connect to filter proxy");
-        // Real Wayland clients request wl_display.get_registry (object 1, opcode 1, new_id = 2) first.
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
         let mut get_reg = [0u8; 12];
         get_reg[0..4].copy_from_slice(&1u32.to_ne_bytes());
         get_reg[4..6].copy_from_slice(&1u16.to_ne_bytes());
         get_reg[6..8].copy_from_slice(&12u16.to_ne_bytes());
         get_reg[8..12].copy_from_slice(&2u32.to_ne_bytes());
         client.write_all(&get_reg).expect("send get_registry");
-        thread::sleep(Duration::from_millis(20));
+
         let mut received = [0u8; 128];
         let bytes_read = client
             .read(&mut received)
             .expect("read sanitized client stream");
 
-        // Parse received messages on client side
         let header1 = WaylandHeader::parse(&received[..bytes_read]).expect("parse header 1");
         let global1 =
             RegistryGlobal::parse(&received[8..header1.size as usize]).expect("parse global 1");
         assert_eq!(global1.interface, "wl_compositor");
-
-        // Assert that client received ONLY 1 message (wl_compositor), and wlr_screencopy_v1 was dropped!
         assert_eq!(bytes_read, header1.size as usize);
 
         comp_handle.join().expect("join comp thread");
@@ -618,8 +656,9 @@ mod tests {
     #[test]
     fn test_proxy_multi_client_concurrency() {
         let temp_dir = std::env::temp_dir();
-        let proxy_sock = temp_dir.join("test_kurogane_multi_proxy.sock");
-        let comp_sock = temp_dir.join("test_kurogane_multi_comp.sock");
+        let pid = std::process::id();
+        let proxy_sock = temp_dir.join(format!("test_kurogane_multi_proxy_{}.sock", pid));
+        let comp_sock = temp_dir.join(format!("test_kurogane_multi_comp_{}.sock", pid));
 
         let _ = std::fs::remove_file(&proxy_sock);
         let _ = std::fs::remove_file(&comp_sock);
@@ -630,7 +669,6 @@ mod tests {
         start_proxy(proxy_sock.to_str().unwrap(), comp_sock.to_str().unwrap())
             .expect("start multi proxy");
 
-        // Compositor thread handles 2 connections concurrently
         let comp_handle = thread::spawn(move || {
             let (mut s1, _) = comp_listener.accept().expect("comp accept conn 1");
             let (mut s2, _) = comp_listener.accept().expect("comp accept conn 2");
@@ -643,7 +681,6 @@ mod tests {
             s2.read_exact(&mut b2).expect("s2 read");
             assert_eq!(&b2[8..16], b"CLIENT_2");
 
-            // Reply to both with valid 16-byte frames
             let mut r1 = [0u8; 16];
             let mut h1 = [0u8; 8];
             WaylandHeader {
@@ -669,9 +706,8 @@ mod tests {
             s2.write_all(&r2).expect("s2 write");
         });
 
-        thread::sleep(Duration::from_millis(50));
+        wait_for_socket(&proxy_sock);
 
-        // Connect Client 1 and Client 2 simultaneously
         let mut c1 = UnixStream::connect(&proxy_sock).expect("c1 connect");
         let mut c2 = UnixStream::connect(&proxy_sock).expect("c2 connect");
 
@@ -697,11 +733,9 @@ mod tests {
         m2[..8].copy_from_slice(&hm2);
         m2[8..16].copy_from_slice(b"CLIENT_2");
 
-        // Both write without either closing
         c1.write_all(&m1).expect("c1 write");
         c2.write_all(&m2).expect("c2 write");
 
-        // Both read their respective replies concurrently
         let mut rep1 = [0u8; 16];
         let mut rep2 = [0u8; 16];
         c1.read_exact(&mut rep1).expect("c1 read");
@@ -714,5 +748,75 @@ mod tests {
 
         let _ = std::fs::remove_file(&proxy_sock);
         let _ = std::fs::remove_file(&comp_sock);
+    }
+
+    #[test]
+    fn test_reactor_tears_down_session_on_epipe_without_spin() {
+        let (c_client, p_client) = UnixStream::pair().unwrap();
+        let (p_server, c_server) = UnixStream::pair().unwrap();
+        let mut session = crate::wayland_engine::ClientSession::new(p_client, p_server).unwrap();
+
+        // Queue a frame to the client, close the peer immediately, verify EPIPE propagates.
+        let frame = crate::wayland_engine::StaticWaylandFrame::from_parts(1, 0, &[0u8; 16], &[])
+            .expect("valid frame");
+        session.client_out_queue.push_back(frame);
+        drop(c_client);
+        drop(c_server);
+
+        let err = session.step_client_out();
+        assert!(
+            err.is_err(),
+            "step_client_out must surface EPIPE so reactor tears down session immediately"
+        );
+    }
+
+    #[test]
+    fn test_relay_packet_seal_failure_rolls_back_all_batch_fds() {
+        let (s1, s2) = UnixStream::pair().unwrap();
+        s1.set_nonblocking(true).unwrap();
+        s2.set_nonblocking(true).unwrap();
+
+        let sealed_name = std::ffi::CString::new("sealed_fd").unwrap();
+        let unsealed_name = std::ffi::CString::new("unsealed_fd").unwrap();
+        let fd_sealed =
+            unsafe { libc::memfd_create(sealed_name.as_ptr(), libc::MFD_ALLOW_SEALING) };
+        let fd_unsealed =
+            unsafe { libc::memfd_create(unsealed_name.as_ptr(), libc::MFD_ALLOW_SEALING) };
+        assert!(fd_sealed >= 0 && fd_unsealed >= 0);
+        assert_eq!(
+            unsafe {
+                libc::fcntl(
+                    fd_sealed,
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+                )
+            },
+            0
+        );
+
+        let payload = [1u8; 8];
+        let iov = [IoSlice::new(&payload)];
+        let fds = [fd_sealed, fd_unsealed];
+        let cmsg = [ControlMessage::ScmRights(&fds)];
+        sendmsg::<()>(s1.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None).unwrap();
+        unsafe {
+            libc::close(fd_sealed);
+            libc::close(fd_unsealed);
+        }
+
+        let mut buf = [0u8; 64];
+        let mut anc = AncillaryFdBuffer::<32>::new();
+        let res = relay_packet_with_policy(
+            s2.as_raw_fd(),
+            s1.as_raw_fd(),
+            &mut buf,
+            &mut anc,
+            BufferSealPolicy::RejectUnsealed,
+        );
+        assert!(res.is_err());
+        assert!(
+            anc.is_empty(),
+            "All batch FDs must be closed and cleared on seal error"
+        );
     }
 }

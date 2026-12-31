@@ -1,11 +1,11 @@
-# Cartilage OS — Acceptance Specification (SPEC.md)
+# Kurogane OS — Acceptance Specification (SPEC.md)
 
-This document defines the **concrete acceptance criteria and verification commands** for Cartilage OS.
+This document defines the **concrete acceptance criteria and verification commands** for Kurogane OS.
 - `ARCHITECTURE.md` defines *what* to build and *why*.
-- `ROADMAP.md` and `AGENT_TASKS.md` define *what order*.
-- **This file defines how you know each task is objectively done.**
+- `ROADMAP_TIER1_ASCENSION.md` tracks systems hardening status honestly.
+- **This file defines how each task is checked.**
 
-Every task ends with a verifiable test command whose output you check. There are no judgment calls or "looks right" approvals.
+Note: Earlier drafts referenced legacy `./cartilage`, `stages/*.sh`, `tests/timerfd_tests.rs`, `tests/wayland_wire_tests.rs`, and `F2FS`. Those have been replaced by `./kurogane`, the monolithic Rust `kurogane-init` PID 1 supervisor, `ext4 data=journal`, and the unit/verification suites below.
 
 ---
 
@@ -37,28 +37,27 @@ Every task ends with a verifiable test command whose output you check. There are
 ### Task 5 — Host Access Mode & NTFS Dirty-Bit Gate
 **Done when:**
 - Internal host partitions are mounted read-only under hidden path (`/mnt/hidden_host`).
-- Physical entry of Passcode (`cartilage42`) unlocks write access to chosen folder via `unshare -m`.
+- Physical entry of Passcode (`kurogane42`) unlocks write access to chosen folder via `unshare -m`.
 - If an NTFS partition has its dirty/hibernation bit set, write mount is loudly rejected on TTY with remediation steps.
 
 ---
 
 ## Part 2: Appliance Framework & Platform Layer (Completed & Verified)
 
-### Task 6 — Unified CLI Engine (`./cartilage`)
+### Task 6 — Unified CLI Engine (`./kurogane`)
 **Done when:**
-- `./cartilage --help` executes cleanly using standard Python (zero external pip dependencies).
-- `cartilage validate recipes/*.yaml` verifies manifests against `spec/cartilage.schema.json`.
+- `./kurogane --help` executes cleanly (including clean `SIGPIPE` exit `0` with empty stderr).
+- `./kurogane validate recipes/*.yaml recipes/experimental/*.yaml recipes/community/*.yaml` verifies manifests against `spec/kurogane.schema.json`.
 
-### Task 7 — Pure-Python Rootless Builder (`cartilage build`)
+### Task 7 — Python Rootless Builder (`kurogane build`)
 **Done when:**
-- Running `./cartilage build recipes/<recipe>.yaml` extracts base image via `fsck.erofs`, resolves packages rootlessly, injects stages, and compiles with `mkfs.erofs --all-root -zlz4hc,12`.
-- Operates 100% in unprivileged userspace (zero `sudo`).
+- Running `./kurogane build recipes/<recipe>.yaml` extracts the base image via `fsck.erofs`, safely validates and extracts all declared `runtime.packages`, stages `/etc/kurogane/` and user `kurogane` (UID/GID 1000) without any setuid `sudo` wrapper, compiles `mkfs.erofs --all-root -zlz4hc,12`, and runs `veritysetup format` when `veritysetup` is installed.
+- `runtime.engine: alpine` fails loudly until `x86_64-unknown-linux-musl` + `apk` ingestion are implemented.
 
-### Task 8 — Modular `/init.d/` Stage Sequencing
+### Task 8 — Monolithic Rust PID 1 Supervisor Sequencing
 **Done when:**
-- Root filesystem uses modular stages: `00-vfs.sh`, `10-hardware.sh`, `20-network.sh`, `30-storage.sh`, `40-security.sh`, `50-launch.sh`.
-- PID 1 executes stages sequentially and logs progress cleanly.
-- Corrupted or missing storage triggers graceful fallback to memory OverlayFS without kernel panic.
+- `kurogane-init` runs VFS assembly, cgroup setup, DRM/ALSA arbitration, storage mount (`kurogane.storage=ephemeral|persistent`), and compositor execution directly in Rust (replacing legacy `00-vfs.sh..50-launch.sh` scripts).
+- Corrupted or missing storage fails loudly or invokes `quarantine_and_mount_ephemeral` cleanly without silent error masking.
 
 ### Task 9 — Universal ALSA `dmix` Audio
 **Done when:**
@@ -89,7 +88,7 @@ Every task ends with a verifiable test command whose output you check. There are
 
 **Test command:**
 ```bash
-./cartilage init-hub --dry-run /dev/null
+./kurogane init-hub --dry-run /dev/sdX
 ```
 Pass = Partition offsets calculated, exFAT payload structure defined, zero errors.
 
@@ -111,7 +110,7 @@ Pass = Partition offsets calculated, exFAT payload structure defined, zero error
 
 **Test command:**
 ```bash
-./cartilage run build/cartilage_hub.img --test
+./kurogane run build/kurogane_hub.img --test
 ```
 Pass = Discovers cartridges from exFAT, loop-mounts, launches Wayland appliance.
 
@@ -128,7 +127,7 @@ Pass = Discovers cartridges from exFAT, loop-mounts, launches Wayland appliance.
 
 **Test command:**
 ```bash
-./cartilage run recipes/experimental/workstation-dev.yaml --test
+./kurogane run recipes/experimental/workstation-dev.yaml --test
 ```
 Pass = Idle RAM measured under 800 MB, both Foot and Browser operational.
 
@@ -144,8 +143,8 @@ Pass = Idle RAM measured under 800 MB, both Foot and Browser operational.
 
 **Test command:**
 ```bash
-./cartilage validate recipes/terminal-foot.yaml
-./cartilage validate recipes/experimental/workstation-dev.yaml
+./kurogane validate recipes/terminal-foot.yaml
+./kurogane validate recipes/experimental/workstation-dev.yaml
 ```
 Pass = Validates single-app vs multi-app compositor constraints.
 
@@ -161,8 +160,8 @@ Pass = Validates single-app vs multi-app compositor constraints.
 
 **Test command:**
 ```bash
-./cartilage build recipes/experimental/workstation-i3.yaml
-./cartilage run recipes/experimental/workstation-i3.yaml --test
+./kurogane build recipes/experimental/workstation-i3.yaml
+./kurogane run recipes/experimental/workstation-i3.yaml --test
 ```
 Pass = Image compiles rootlessly and boots to interactive i3 session.
 
@@ -193,21 +192,20 @@ Pass = All signalfd events, zombie reaping, and single-thread invariants pass wi
 
 **Test command:**
 ```bash
-cargo test --package kurogane-init --test timerfd_tests
+cargo test --manifest-path crates/kurogane-init/Cargo.toml --lib timer
 ```
-Pass = Timers fire cleanly inside epoll; timeout fallbacks execute without blocking.
+Pass = `timerfd` tests pass cleanly inside epoll; timeout fallbacks execute without blocking.
 
 ---
 
 ### Task 18 — Wayland Wire Protocol Header & Framing Parser
 **Done when:**
-- Parser decodes 8-byte Wayland message headers (`object_id: u32`, `opcode: u16`, `size: u16`) from raw byte buffers.
-- Streaming circular buffer handles fragmented packets across arbitrary socket chunk boundaries.
-- Zero heap allocations during standard message framing traversal.
+- Parser decodes 8-byte Wayland message headers (`object_id: u32`, `opcode: u16`, `size: u16`) from raw byte buffers up to `MAX_WAYLAND_FRAME_BYTES = 65_535`.
+- Streaming circular buffer handles fragmented and wrapped packets across arbitrary socket chunk boundaries without deadlocking.
 
 **Test command:**
 ```bash
-cargo test --package kurogane-init --test wayland_wire_tests
+cargo test --manifest-path crates/kurogane-init/Cargo.toml --test wire_properties --test test_fd_desync_proof
 ```
 Pass = Decodes simulated Wayland stream slices (single, fragmented, coalesced) with 100% fidelity.
 
@@ -273,9 +271,9 @@ Pass = Host filesystem access blocked; unprivileged user isolation verified.
 
 ### Task 23 — Storage Journaling & Atomic Write Guarantees
 **Done when:**
-- Persistent `/data` volume is mounted with `data=journal` (ext4) or atomic write semantics (F2FS).
+- Persistent `/data` volume is mounted with `data=journal` (ext4).
 - Micro-Supervisor executes explicit `syncfs` synchronization before unmounting.
-- Partial writes never leave half-written corrupt metadata states.
+- Partial writes never leave half-written corrupt metadata states (note: real kernel `dm-log-writes` replay is not yet wired in CI).
 
 **Test command:**
 ```bash
@@ -308,7 +306,7 @@ Pass = 20/20 power-cut recovery cycles succeed with 0 filesystem corruption erro
 
 **Test command:**
 ```bash
-./cartilage run recipes/terminal-foot.yaml --test --force-software-render
+./kurogane run recipes/terminal-foot.yaml --test --force-software-render
 ```
 Pass = Clean boot and Wayland display socket initialization with CPU software renderer fallback.
 

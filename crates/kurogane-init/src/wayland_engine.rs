@@ -45,7 +45,7 @@ impl Drop for OwnedFd {
     }
 }
 
-pub const MAX_WAYLAND_FRAME_BYTES: usize = 32768;
+pub const MAX_WAYLAND_FRAME_BYTES: usize = u16::MAX as usize; // 65_535 (Wayland u16 size max)
 pub const MAX_FDS_PER_FRAME: usize = 8;
 pub const MAX_QUEUED_FRAMES: usize = 256;
 
@@ -767,10 +767,11 @@ pub fn extract_registry_global_interface(data: &[u8]) -> Option<&str> {
     // payload[0..4] = name (u32)
     // payload[4..8] = len (u32, bytes including null)
     let str_len = u32::from_ne_bytes([data[12], data[13], data[14], data[15]]) as usize;
-    if str_len == 0 || data.len() < 16 + str_len {
+    let end = 16usize.checked_add(str_len)?;
+    if str_len == 0 || data.len() < end || data[end - 1] != 0 {
         return None;
     }
-    let str_bytes = &data[16..16 + str_len - 1]; // omit trailing null
+    let str_bytes = &data[16..end - 1]; // omit validated trailing NUL
     std::str::from_utf8(str_bytes).ok()
 }
 
@@ -829,7 +830,7 @@ impl From<usize> for FdExpectation {
 /// Parses the payload of wl_registry.bind request without heap allocation:
 /// payload[8..12] = name (u32)
 /// payload[12..16] = str_len (u32)
-/// payload[16..16+str_len] = interface name
+/// payload[16..16+str_len] = interface name (NUL-terminated)
 /// payload[pad..] = version (u32), new_id (u32)
 pub fn parse_registry_bind_payload(data: &[u8]) -> Option<(u32, &str, u32, u32)> {
     if data.len() < 24 {
@@ -837,14 +838,16 @@ pub fn parse_registry_bind_payload(data: &[u8]) -> Option<(u32, &str, u32, u32)>
     }
     let name = u32::from_ne_bytes([data[8], data[9], data[10], data[11]]);
     let str_len = u32::from_ne_bytes([data[12], data[13], data[14], data[15]]) as usize;
-    if str_len == 0 || data.len() < 16 + str_len {
+    let str_end = 16usize.checked_add(str_len)?;
+    if str_len == 0 || data.len() < str_end || data[str_end - 1] != 0 {
         return None;
     }
-    let str_bytes = &data[16..16 + str_len - 1]; // omit trailing null
+    let str_bytes = &data[16..str_end - 1]; // omit validated trailing NUL
     let iface = std::str::from_utf8(str_bytes).ok()?;
     let pad = (4 - (str_len % 4)) % 4;
-    let version_offset = 16 + str_len + pad;
-    if data.len() < version_offset + 8 {
+    let version_offset = str_end.checked_add(pad)?;
+    let end_offset = version_offset.checked_add(8)?;
+    if data.len() < end_offset {
         return None;
     }
     let version = u32::from_ne_bytes([
@@ -930,27 +933,26 @@ impl ClientSession {
             // Censored interface: strictly 0 FDs
             (WaylandInterface::Censored, _, _) => FdExpectation::Exact(0),
 
-            // Server to Client (Known 1 FD):
-            // wl_keyboard.keymap: opcode 0 -> 1 FD
+            // Server to Client (verified against system wayland*.xml protocols):
+            // wl_keyboard.keymap: event 0 -> 1 FD
             (WaylandInterface::Keyboard, 0, true) => FdExpectation::Exact(1),
-            // wl_data_source.send: opcode 0 -> 1 FD
-            (WaylandInterface::DataSource, 0, true) => FdExpectation::Exact(1),
-            // zwp_linux_dmabuf_feedback_v1.format_table: opcode 0 -> 1 FD
-            (WaylandInterface::LinuxDmabufFeedback, 0, true) => FdExpectation::Exact(1),
-            // wp_linux_drm_syncobj_manager_v1: timeline sync FD events
-            (WaylandInterface::LinuxDrmSyncobj, _, true) => FdExpectation::Exact(1),
-            // zwlr_export_dmabuf_frame_v1.frame: opcode 0 -> 1 FD
+            // wl_data_source.send: event 1 -> 1 FD (event 0 is `target`, 0 FDs)
+            (WaylandInterface::DataSource, 1, true) => FdExpectation::Exact(1),
+            // zwp_linux_dmabuf_feedback_v1.format_table: event 1 -> 1 FD (event 0 is `done`, 0 FDs)
+            (WaylandInterface::LinuxDmabufFeedback, 1, true) => FdExpectation::Exact(1),
+            // zwlr_export_dmabuf_frame_v1.frame: event 0 -> 1 FD
             (WaylandInterface::WlrExportDmabuf, 0, true) => FdExpectation::Exact(1),
 
-            // Client to Server (Known 1 FD):
-            // wl_shm.create_pool: opcode 0 -> 1 FD
+            // Client to Server (verified against system wayland*.xml protocols):
+            // wl_shm.create_pool: request 0 -> 1 FD
             (WaylandInterface::Shm, 0, false) => FdExpectation::Exact(1),
-            // wl_data_offer.receive: opcode 0 -> 1 FD
-            (WaylandInterface::DataOffer, 0, false) => FdExpectation::Exact(1),
-            // zwp_linux_buffer_params_v1.add: opcode 0 -> 1 FD
-            (WaylandInterface::LinuxBufferParams, 0, false) => FdExpectation::Exact(1),
-            // wp_linux_drm_syncobj_manager_v1: imports timeline FD
-            (WaylandInterface::LinuxDrmSyncobj, _, false) => FdExpectation::Exact(1),
+            // wl_data_offer.receive: request 1 -> 1 FD (request 0 is `accept`, 0 FDs)
+            (WaylandInterface::DataOffer, 1, false) => FdExpectation::Exact(1),
+            // zwp_linux_buffer_params_v1.add: request 1 -> 1 FD (request 0 is `destroy`, 0 FDs)
+            (WaylandInterface::LinuxBufferParams, 1, false) => FdExpectation::Exact(1),
+            // wp_linux_drm_syncobj_manager_v1.import_timeline: request 2 -> 1 FD
+            // (request 0 `destroy` and request 1 `get_surface` carry 0 FDs)
+            (WaylandInterface::LinuxDrmSyncobj, 2, false) => FdExpectation::Exact(1),
 
             // Known zero-FD core interfaces:
             (WaylandInterface::Display, _, _) => FdExpectation::Exact(0),
@@ -962,11 +964,19 @@ impl ClientSession {
             (WaylandInterface::Touch, _, _) => FdExpectation::Exact(0),
             (WaylandInterface::Seat, _, _) => FdExpectation::Exact(0),
             (WaylandInterface::XdgWmBase, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::DataDeviceManager, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::DataDevice, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::ShmPool, _, _) => FdExpectation::Exact(0),
 
-            // Known interfaces with zero FDs for non-FD opcodes:
+            // Known interfaces with zero FDs for all other opcodes:
             (WaylandInterface::LinuxDmabuf, _, _) => FdExpectation::Exact(0),
-            (WaylandInterface::Keyboard, _, true) => FdExpectation::Exact(0),
-            (WaylandInterface::Shm, _, false) => FdExpectation::Exact(0),
+            (WaylandInterface::LinuxDmabufFeedback, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::LinuxBufferParams, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::LinuxDrmSyncobj, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::DataSource, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::DataOffer, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::Keyboard, _, _) => FdExpectation::Exact(0),
+            (WaylandInterface::Shm, _, _) => FdExpectation::Exact(0),
 
             // Unmodeled / unknown extension:
             _ => FdExpectation::Unknown,
@@ -1000,6 +1010,8 @@ impl ClientSession {
     }
 
     /// Read incoming bytes and SCM_RIGHTS file descriptors while enforcing `seal_policy`.
+    /// Validates `MSG_CTRUNC` and stages all FDs in the batch atomically so a seal failure
+    /// on FD #2 closes FD #1 as well (zero leaks / zero queue desync).
     pub fn pump_read_with_policy<Q: FdQueue>(
         sock: RawFd,
         buf: &mut Vec<u8>,
@@ -1008,6 +1020,7 @@ impl ClientSession {
     ) -> Result<bool, Errno> {
         let mut temp_buf = [0u8; MAX_READ_CHUNK];
         let bytes_read;
+        let mut staged_fds = StaticFdQueue::<MAX_FDS_PER_MSG>::new();
 
         {
             let mut iov = [IoSliceMut::new(&mut temp_buf)];
@@ -1019,29 +1032,48 @@ impl ClientSession {
                 Err(e) => return Err(e),
             };
 
+            let ctrunc = msg.flags.contains(MsgFlags::MSG_CTRUNC);
             bytes_read = msg.bytes;
-            if bytes_read == 0 {
-                return Ok(false); // EOF
-            }
 
             if let Ok(cmsgs) = msg.cmsgs() {
                 for cmsg in cmsgs {
                     if let ControlMessageOwned::ScmRights(fds) = cmsg {
                         for fd in fds {
-                            if seal_policy != crate::BufferSealPolicy::Disabled
-                                && crate::wayland_wire::inspect_and_enforce_fd(fd, seal_policy)
-                                    .is_err()
-                            {
+                            if staged_fds.push(fd).is_err() {
                                 unsafe { libc::close(fd) };
+                                // staged_fds Drop closes all earlier FDs in this batch.
                                 return Err(Errno::EPROTO);
-                            }
-                            if fd_queue.push_fd(fd).is_err() {
-                                // Fail closed rather than desynchronizing bytes from dropped FDs.
-                                return Err(Errno::ENOBUFS);
                             }
                         }
                     }
                 }
+            }
+
+            if ctrunc {
+                // Kernel truncated ancillary FDs -> permanent stream desync; drop batch and disconnect.
+                return Err(Errno::EPROTO);
+            }
+
+            if bytes_read == 0 {
+                // EOF; staged_fds Drop closes any attached FDs.
+                return Ok(false);
+            }
+
+            if seal_policy != crate::BufferSealPolicy::Disabled {
+                for &fd in staged_fds.as_slice() {
+                    if crate::wayland_wire::inspect_and_enforce_fd(fd, seal_policy).is_err() {
+                        // staged_fds Drop closes ALL FDs in this batch including previously checked ones.
+                        return Err(Errno::EPROTO);
+                    }
+                }
+            }
+        }
+
+        // Only enqueue after the entire batch passed ctrunc + seal validation.
+        while let Some(fd) = staged_fds.pop() {
+            if fd_queue.push_fd(fd).is_err() {
+                // BijectiveFdQueue::push already closed `fd`; staged_fds Drop closes the rest.
+                return Err(Errno::ENOBUFS);
             }
         }
 
@@ -1049,13 +1081,13 @@ impl ClientSession {
         Ok(true)
     }
 
-    /// Extracts complete frames from buffer without stripping or leaking fragmented streams.
-    /// Oversized frames fail closed (clearing buffer and FD queue) instead of corrupting alignment.
-    pub fn extract_frames<F, E, Q>(
+    /// Strict framing extraction: returns `Err(ProtocolError)` and clears `buf` + `fd_queue`
+    /// on fatal framing violations (`size < 8` or `size > MAX_WAYLAND_FRAME_BYTES`).
+    pub fn try_extract_frames<F, E, Q>(
         buf: &mut Vec<u8>,
         fd_queue: &mut Q,
         expected_fds_fn: F,
-    ) -> Vec<WaylandFrame>
+    ) -> Result<Vec<WaylandFrame>, ProtocolError>
     where
         F: Fn(u32, u16) -> E,
         E: Into<FdExpectation>,
@@ -1068,11 +1100,18 @@ impl ClientSession {
             let opcode = u16::from_ne_bytes([buf[4], buf[5]]);
             let size = u16::from_ne_bytes([buf[6], buf[7]]) as usize;
 
-            if !(8..=MAX_WAYLAND_FRAME_BYTES).contains(&size) {
-                // Fatal protocol framing violation: do NOT drain only 8 bytes (causes framing confusion).
+            if size < 8 {
                 buf.clear();
                 fd_queue.clear();
-                return frames;
+                return Err(ProtocolError::InvalidHeader { size });
+            }
+            if size > MAX_WAYLAND_FRAME_BYTES {
+                buf.clear();
+                fd_queue.clear();
+                return Err(ProtocolError::FrameTooLarge {
+                    size,
+                    max: MAX_WAYLAND_FRAME_BYTES,
+                });
             }
 
             if buf.len() < size {
@@ -1102,7 +1141,22 @@ impl ClientSession {
             frames.push(frame);
         }
 
-        frames
+        Ok(frames)
+    }
+
+    /// Extracts complete frames from buffer without stripping or leaking fragmented streams.
+    /// Prefer `try_extract_frames` so callers disconnect on framing violations.
+    pub fn extract_frames<F, E, Q>(
+        buf: &mut Vec<u8>,
+        fd_queue: &mut Q,
+        expected_fds_fn: F,
+    ) -> Vec<WaylandFrame>
+    where
+        F: Fn(u32, u16) -> E,
+        E: Into<FdExpectation>,
+        Q: FdQueue,
+    {
+        Self::try_extract_frames(buf, fd_queue, expected_fds_fn).unwrap_or_default()
     }
 
     /// Flushes outgoing queued frames, preserving SCM_RIGHTS boundaries.
@@ -1137,6 +1191,41 @@ impl ClientSession {
         Ok(())
     }
 
+    /// Helper: inserts a newly allocated Wayland object ID, rejecting IDs 0 and 1 (`wl_display`)
+    /// and failing closed (`EPROTO`) when the fixed-capacity object registry is full.
+    fn insert_new_object(&mut self, new_id: u32, iface: WaylandInterface) -> Result<(), Errno> {
+        if new_id == 0 || new_id == 1 {
+            return Err(Errno::EPROTO);
+        }
+        if !self.object_interfaces.insert(new_id, iface) {
+            return Err(Errno::EPROTO);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if a client request opcode destroys/releases its target object.
+    fn is_client_destructor(iface: WaylandInterface, opcode: u16) -> bool {
+        matches!(
+            (iface, opcode),
+            (WaylandInterface::Surface, 0)
+                | (WaylandInterface::Subcompositor, 0)
+                | (WaylandInterface::Keyboard, 0)
+                | (WaylandInterface::Pointer, 1)
+                | (WaylandInterface::Touch, 0)
+                | (WaylandInterface::Seat, 3)
+                | (WaylandInterface::Shm, 1)
+                | (WaylandInterface::ShmPool, 1)
+                | (WaylandInterface::DataOffer, 2)
+                | (WaylandInterface::DataSource, 1)
+                | (WaylandInterface::DataDevice, 2)
+                | (WaylandInterface::LinuxDmabuf, 0)
+                | (WaylandInterface::LinuxBufferParams, 0)
+                | (WaylandInterface::LinuxDmabufFeedback, 0)
+                | (WaylandInterface::LinuxDrmSyncobj, 0)
+                | (WaylandInterface::XdgWmBase, 0)
+        )
+    }
+
     /// Read and queue frames from client to server.
     pub fn step_client_in(&mut self) -> Result<bool, Errno> {
         let ok = Self::pump_read_with_policy(
@@ -1150,11 +1239,12 @@ impl ClientSession {
         }
 
         let interfaces = &self.object_interfaces;
-        let frames = Self::extract_frames(
+        let frames = Self::try_extract_frames(
             &mut self.client_in_buf,
             &mut self.client_in_fds,
             |id, op| Self::resolve_expected_fds(interfaces, id, op, false),
-        );
+        )
+        .map_err(|_| Errno::EPROTO)?;
 
         for frame in frames {
             // Immediate censorship drop: Swallow client frames targeting censored objects
@@ -1174,15 +1264,23 @@ impl ClientSession {
                     frame.data[10],
                     frame.data[11],
                 ]);
-                self.registry_ids.push(new_id);
-                self.object_interfaces
-                    .insert(new_id, WaylandInterface::Registry);
+                if new_id == 0 || new_id == 1 {
+                    return Err(Errno::EPROTO);
+                }
+                if !self.registry_ids.contains(&new_id) && !self.registry_ids.push(new_id) {
+                    // Fail closed: never allow untracked wl_registry IDs to bypass censorship.
+                    return Err(Errno::EPROTO);
+                }
+                self.insert_new_object(new_id, WaylandInterface::Registry)?;
             }
             // 2. Client binds global on wl_registry: wl_registry.bind (opcode 0)
             else if self.registry_ids.contains(&frame.object_id) && frame.opcode == 0 {
                 if let Some((name, iface_str, _version, new_id)) =
                     parse_registry_bind_payload(&frame.data)
                 {
+                    if new_id == 0 || new_id == 1 {
+                        return Err(Errno::EPROTO);
+                    }
                     // If name is suppressed or interface is blacklisted: censor and drop!
                     if self.suppressed_global_names.contains(&name)
                         || is_blacklisted_interface(iface_str)
@@ -1191,8 +1289,7 @@ impl ClientSession {
                             "\x1b[1;33m[kurogane-proxy]\x1b[0m BLOCKED adversarial wl_registry.bind: '{}' (name: {}, new_id: {})",
                             iface_str, name, new_id
                         );
-                        self.object_interfaces
-                            .insert(new_id, WaylandInterface::Censored);
+                        self.insert_new_object(new_id, WaylandInterface::Censored)?;
                         continue; // Drop the bind frame! Never reaches the compositor!
                     }
 
@@ -1209,84 +1306,88 @@ impl ClientSession {
                         "xdg_wm_base" => WaylandInterface::XdgWmBase,
                         _ => WaylandInterface::Unknown,
                     };
-                    self.object_interfaces.insert(new_id, iface);
+                    self.insert_new_object(new_id, iface)?;
                 }
             }
-            // 3. Sub-constructors from known interfaces
+            // 3. Sub-constructors and destructors from known interfaces
             else if let Some(parent_iface) = self.object_interfaces.get(frame.object_id) {
-                match parent_iface {
-                    WaylandInterface::Compositor if frame.opcode == 0 && frame.data.len() >= 12 => {
-                        let new_id = u32::from_ne_bytes([
-                            frame.data[8],
-                            frame.data[9],
-                            frame.data[10],
-                            frame.data[11],
-                        ]);
-                        self.object_interfaces
-                            .insert(new_id, WaylandInterface::Surface);
-                    }
-                    WaylandInterface::Seat if frame.data.len() >= 12 => {
-                        let new_id = u32::from_ne_bytes([
-                            frame.data[8],
-                            frame.data[9],
-                            frame.data[10],
-                            frame.data[11],
-                        ]);
-                        match frame.opcode {
-                            0 => {
-                                self.object_interfaces
-                                    .insert(new_id, WaylandInterface::Pointer);
-                            }
-                            1 => {
-                                self.object_interfaces
-                                    .insert(new_id, WaylandInterface::Keyboard);
-                            }
-                            2 => {
-                                self.object_interfaces
-                                    .insert(new_id, WaylandInterface::Touch);
-                            }
-                            _ => {}
+                if Self::is_client_destructor(parent_iface, frame.opcode) {
+                    self.object_interfaces.remove(frame.object_id);
+                    self.registry_ids.remove(&frame.object_id);
+                } else {
+                    match parent_iface {
+                        WaylandInterface::Compositor
+                            if frame.opcode == 0 && frame.data.len() >= 12 =>
+                        {
+                            let new_id = u32::from_ne_bytes([
+                                frame.data[8],
+                                frame.data[9],
+                                frame.data[10],
+                                frame.data[11],
+                            ]);
+                            self.insert_new_object(new_id, WaylandInterface::Surface)?;
                         }
-                    }
-                    WaylandInterface::DataDeviceManager if frame.data.len() >= 12 => {
-                        let new_id = u32::from_ne_bytes([
-                            frame.data[8],
-                            frame.data[9],
-                            frame.data[10],
-                            frame.data[11],
-                        ]);
-                        match frame.opcode {
-                            0 => {
-                                self.object_interfaces
-                                    .insert(new_id, WaylandInterface::DataSource);
-                            }
-                            1 => {
-                                self.object_interfaces
-                                    .insert(new_id, WaylandInterface::DataDevice);
-                            }
-                            _ => {}
+                        WaylandInterface::Shm if frame.opcode == 0 && frame.data.len() >= 12 => {
+                            let new_id = u32::from_ne_bytes([
+                                frame.data[8],
+                                frame.data[9],
+                                frame.data[10],
+                                frame.data[11],
+                            ]);
+                            self.insert_new_object(new_id, WaylandInterface::ShmPool)?;
                         }
-                    }
-                    WaylandInterface::LinuxDmabuf if frame.data.len() >= 12 => {
-                        let new_id = u32::from_ne_bytes([
-                            frame.data[8],
-                            frame.data[9],
-                            frame.data[10],
-                            frame.data[11],
-                        ]);
-                        match frame.opcode {
-                            1 => {
-                                self.object_interfaces
-                                    .insert(new_id, WaylandInterface::LinuxBufferParams);
+                        WaylandInterface::Seat if frame.data.len() >= 12 => {
+                            let new_id = u32::from_ne_bytes([
+                                frame.data[8],
+                                frame.data[9],
+                                frame.data[10],
+                                frame.data[11],
+                            ]);
+                            match frame.opcode {
+                                0 => self.insert_new_object(new_id, WaylandInterface::Pointer)?,
+                                1 => self.insert_new_object(new_id, WaylandInterface::Keyboard)?,
+                                2 => self.insert_new_object(new_id, WaylandInterface::Touch)?,
+                                _ => {}
                             }
-                            2 => {
-                                self.object_interfaces
-                                    .insert(new_id, WaylandInterface::LinuxDmabufFeedback);
-                            }
-                            _ => {}
                         }
+                        WaylandInterface::DataDeviceManager if frame.data.len() >= 12 => {
+                            let new_id = u32::from_ne_bytes([
+                                frame.data[8],
+                                frame.data[9],
+                                frame.data[10],
+                                frame.data[11],
+                            ]);
+                            match frame.opcode {
+                                0 => {
+                                    self.insert_new_object(new_id, WaylandInterface::DataSource)?
+                                }
+                                1 => {
+                                    self.insert_new_object(new_id, WaylandInterface::DataDevice)?
+                                }
+                                _ => {}
+                            }
+                        }
+                        WaylandInterface::LinuxDmabuf if frame.data.len() >= 12 => {
+                            let new_id = u32::from_ne_bytes([
+                                frame.data[8],
+                                frame.data[9],
+                                frame.data[10],
+                                frame.data[11],
+                            ]);
+                            match frame.opcode {
+                                1 => self.insert_new_object(
+                                    new_id,
+                                    WaylandInterface::LinuxBufferParams,
+                                )?,
+                                2 | 3 => self.insert_new_object(
+                                    new_id,
+                                    WaylandInterface::LinuxDmabufFeedback,
+                                )?,
+                                _ => {}
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
 
@@ -1312,11 +1413,12 @@ impl ClientSession {
         }
 
         let interfaces = &self.object_interfaces;
-        let frames = Self::extract_frames(
+        let frames = Self::try_extract_frames(
             &mut self.server_in_buf,
             &mut self.server_in_fds,
             |id, op| Self::resolve_expected_fds(interfaces, id, op, true),
-        );
+        )
+        .map_err(|_| Errno::EPROTO)?;
 
         for frame in frames {
             // Reclaim deleted object IDs (wl_display.delete_id, object 1, opcode 1)
@@ -1330,16 +1432,8 @@ impl ClientSession {
                 self.object_interfaces.remove(deleted_id);
                 self.registry_ids.remove(&deleted_id);
             }
-            // Filter global events from recognized wl_registry objects, and fail closed
-            // for object_id=2 when it has not been bound to a known non-registry interface
-            // (e.g., compositor emits globals on default registry ID 2 without prior get_registry).
-            else if self.registry_ids.contains(&frame.object_id)
-                || (frame.object_id == 2
-                    && matches!(
-                        self.object_interfaces.get(2),
-                        None | Some(WaylandInterface::Registry) | Some(WaylandInterface::Unknown)
-                    ))
-            {
+            // Filter global events strictly from tracked wl_registry objects (never assume unknown object_id == 2).
+            else if self.registry_ids.contains(&frame.object_id) {
                 if frame.opcode == 0 {
                     // wl_registry.global
                     if let Some(interface) = extract_registry_global_interface(&frame.data) {
@@ -1354,8 +1448,12 @@ impl ClientSession {
                             } else {
                                 0
                             };
-                            if name > 0 && !self.suppressed_global_names.contains(&name) {
-                                self.suppressed_global_names.push(name);
+                            if name > 0
+                                && !self.suppressed_global_names.contains(&name)
+                                && !self.suppressed_global_names.push(name)
+                            {
+                                // Fail closed if suppressed global set overflows.
+                                return Err(Errno::EPROTO);
                             }
                             println!(
                                 "\x1b[1;33m[kurogane-proxy]\x1b[0m CENSORED restricted Wayland interface: '{}' (name: {})",
@@ -1394,8 +1492,7 @@ impl ClientSession {
                         frame.data[10],
                         frame.data[11],
                     ]);
-                    self.object_interfaces
-                        .insert(new_id, WaylandInterface::DataOffer);
+                    self.insert_new_object(new_id, WaylandInterface::DataOffer)?;
                 }
             }
 
@@ -1631,26 +1728,175 @@ mod tests {
         let mut buf = Vec::new();
         let mut fds = VecDeque::new();
 
-        // 1. Oversized frame: size = 65535 + 8 (too large for standard frame)
-        // Wayland size field is u16, max 65535, but let's test a frame header with size=65535 > MAX_WAYLAND_FRAME_BYTES if configured
-        let mut oversized_hdr = [0u8; 8];
-        oversized_hdr[0..4].copy_from_slice(&10u32.to_ne_bytes()); // obj 10
-        oversized_hdr[4..6].copy_from_slice(&1u16.to_ne_bytes()); // opcode 1
-        oversized_hdr[6..8].copy_from_slice(&65535u16.to_ne_bytes()); // 65535
-        buf.extend_from_slice(&oversized_hdr);
+        // 1. Valid Wayland max frame size (65535 bytes) waits cleanly for remaining payload.
+        let mut max_hdr = [0u8; 8];
+        max_hdr[0..4].copy_from_slice(&10u32.to_ne_bytes());
+        max_hdr[4..6].copy_from_slice(&1u16.to_ne_bytes());
+        max_hdr[6..8].copy_from_slice(&65535u16.to_ne_bytes());
+        buf.extend_from_slice(&max_hdr);
+        let frames = ClientSession::try_extract_frames(&mut buf, &mut fds, |_, _| 0)
+            .expect("65535 is a valid Wayland u16 frame size");
+        assert!(frames.is_empty());
+        assert_eq!(buf.len(), 8);
 
-        // 2. Normal valid frame following it: size = 12
-        let mut valid_frame = [0u8; 12];
-        valid_frame[0..4].copy_from_slice(&20u32.to_ne_bytes()); // obj 20
-        valid_frame[4..6].copy_from_slice(&2u16.to_ne_bytes()); // opcode 2
-        valid_frame[6..8].copy_from_slice(&12u16.to_ne_bytes()); // size 12
-        valid_frame[8..12].copy_from_slice(&99u32.to_ne_bytes());
-        buf.extend_from_slice(&valid_frame);
+        // 2. Invalid header (size < 8) returns Err and clears buffer + FD queue.
+        buf.clear();
+        let mut bad_hdr = [0u8; 8];
+        bad_hdr[0..4].copy_from_slice(&10u32.to_ne_bytes());
+        bad_hdr[4..6].copy_from_slice(&1u16.to_ne_bytes());
+        bad_hdr[6..8].copy_from_slice(&4u16.to_ne_bytes());
+        buf.extend_from_slice(&bad_hdr);
+        let err = ClientSession::try_extract_frames(&mut buf, &mut fds, |_, _| 0);
+        assert_eq!(err.unwrap_err(), ProtocolError::InvalidHeader { size: 4 });
+        assert!(buf.is_empty());
+    }
 
-        // Oversized frame fails closed (clears buffer & FD queue) to prevent framing confusion.
-        let frames = ClientSession::extract_frames(&mut buf, &mut fds, |_, _| 0);
-        assert_eq!(frames.len(), 0);
-        assert_eq!(buf.len(), 0);
+    #[test]
+    fn test_registry_overflow_and_display_overwrite_fail_closed() {
+        let (c1, _c2) = UnixStream::pair().unwrap();
+        let (s1, _s2) = UnixStream::pair().unwrap();
+        let mut session = ClientSession::new(c1, s1).unwrap();
+
+        // Attempt to overwrite wl_display (new_id = 1) via get_registry -> EPROTO
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&1u32.to_ne_bytes());
+        bad.extend_from_slice(&1u16.to_ne_bytes());
+        bad.extend_from_slice(&12u16.to_ne_bytes());
+        bad.extend_from_slice(&1u32.to_ne_bytes());
+        session.client_in_buf.extend_from_slice(&bad);
+        assert_eq!(session.step_client_in(), Err(Errno::EPROTO));
+        assert_eq!(
+            session.object_interfaces.get(1),
+            Some(WaylandInterface::Display)
+        );
+
+        // 16 distinct registries succeed; 17th fails closed with EPROTO
+        for i in 0..16u32 {
+            let mut req = Vec::new();
+            req.extend_from_slice(&1u32.to_ne_bytes());
+            req.extend_from_slice(&1u16.to_ne_bytes());
+            req.extend_from_slice(&12u16.to_ne_bytes());
+            req.extend_from_slice(&(100 + i).to_ne_bytes());
+            session.client_in_buf.extend_from_slice(&req);
+            assert!(session.step_client_in().is_ok());
+        }
+        let mut req17 = Vec::new();
+        req17.extend_from_slice(&1u32.to_ne_bytes());
+        req17.extend_from_slice(&1u16.to_ne_bytes());
+        req17.extend_from_slice(&12u16.to_ne_bytes());
+        req17.extend_from_slice(&116u32.to_ne_bytes());
+        session.client_in_buf.extend_from_slice(&req17);
+        assert_eq!(session.step_client_in(), Err(Errno::EPROTO));
+    }
+
+    #[test]
+    fn test_resolve_expected_fds_exact_protocol_opcodes() {
+        let mut reg = StaticObjectRegistry::<64>::new();
+        reg.insert(10, WaylandInterface::DataSource);
+        reg.insert(11, WaylandInterface::DataOffer);
+        reg.insert(12, WaylandInterface::LinuxBufferParams);
+        reg.insert(13, WaylandInterface::LinuxDmabufFeedback);
+        reg.insert(14, WaylandInterface::LinuxDrmSyncobj);
+
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 10, 0, true),
+            FdExpectation::Exact(0)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 10, 1, true),
+            FdExpectation::Exact(1)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 11, 0, false),
+            FdExpectation::Exact(0)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 11, 1, false),
+            FdExpectation::Exact(1)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 12, 0, false),
+            FdExpectation::Exact(0)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 12, 1, false),
+            FdExpectation::Exact(1)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 13, 0, true),
+            FdExpectation::Exact(0)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 13, 1, true),
+            FdExpectation::Exact(1)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 14, 0, false),
+            FdExpectation::Exact(0)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 14, 1, false),
+            FdExpectation::Exact(0)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 14, 2, false),
+            FdExpectation::Exact(1)
+        );
+        assert_eq!(
+            ClientSession::resolve_expected_fds(&reg, 14, 0, true),
+            FdExpectation::Exact(0)
+        );
+    }
+
+    #[test]
+    fn test_dmabuf_surface_feedback_and_nul_validation() {
+        let (c1, _c2) = UnixStream::pair().unwrap();
+        let (s1, _s2) = UnixStream::pair().unwrap();
+        let mut session = ClientSession::new(c1, s1).unwrap();
+        session.register_interface(50, WaylandInterface::LinuxDmabuf);
+
+        // zwp_linux_dmabuf_v1::get_surface_feedback (opcode 3, new_id = 51, surface = 10)
+        let mut req = Vec::new();
+        req.extend_from_slice(&50u32.to_ne_bytes());
+        req.extend_from_slice(&3u16.to_ne_bytes());
+        req.extend_from_slice(&16u16.to_ne_bytes());
+        req.extend_from_slice(&51u32.to_ne_bytes());
+        req.extend_from_slice(&10u32.to_ne_bytes());
+        session.client_in_buf.extend_from_slice(&req);
+        assert!(session.step_client_in().is_ok());
+        assert_eq!(
+            session.object_interfaces.get(51),
+            Some(WaylandInterface::LinuxDmabufFeedback)
+        );
+
+        // Missing trailing NUL in wl_registry.global and wl_registry.bind must be rejected
+        let mut bad_global = vec![0u8; 20];
+        bad_global[12..16].copy_from_slice(&4u32.to_ne_bytes());
+        bad_global[16..20].copy_from_slice(b"abcd"); // no NUL
+        assert_eq!(extract_registry_global_interface(&bad_global), None);
+
+        let mut bad_bind = vec![0u8; 28];
+        bad_bind[12..16].copy_from_slice(&4u32.to_ne_bytes());
+        bad_bind[16..20].copy_from_slice(b"abcd"); // no NUL
+        assert_eq!(parse_registry_bind_payload(&bad_bind), None);
+    }
+
+    #[test]
+    fn test_unknown_object_id_2_not_treated_as_registry() {
+        let (c1, _c2) = UnixStream::pair().unwrap();
+        let (s1, _s2) = UnixStream::pair().unwrap();
+        let mut session = ClientSession::new(c1, s1).unwrap();
+        session.suppressed_global_names.push(42);
+
+        // Object 2 is NOT registered as wl_registry; event opcode 1 carrying u32(42) must pass through.
+        let mut evt = Vec::new();
+        evt.extend_from_slice(&2u32.to_ne_bytes());
+        evt.extend_from_slice(&1u16.to_ne_bytes());
+        evt.extend_from_slice(&12u16.to_ne_bytes());
+        evt.extend_from_slice(&42u32.to_ne_bytes());
+        session.server_in_buf.extend_from_slice(&evt);
+        assert!(session.step_server_in().is_ok());
+        assert_eq!(session.client_out_queue.len(), 1);
     }
 
     #[test]

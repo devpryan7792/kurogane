@@ -81,12 +81,17 @@ else
     log_fail "Schema validator failed to reject invalid manifest"
 fi
 
-# Test 5: Safe USB Flash Engine Dry-Run (Task 20)
-echo "==> Test 5: Testing safe block-device flasher in dry-run mode..."
-if ./kurogane flash --dry-run /dev/null recipes/browser-dillo.yaml | grep -q "DRY RUN SUCCESS"; then
-    log_pass "kurogane flash --dry-run /dev/null calculated partition layout cleanly"
+# Test 5: Safe USB Flash Engine Dry-Run Safety Rejection (Task 20)
+echo "==> Test 5: Verifying flash --dry-run rejects non-block targets..."
+set +e
+FLASH_OUT=$(./kurogane flash --dry-run /dev/null recipes/browser-dillo.yaml 2>&1)
+FLASH_RC=$?
+set -e
+if [[ ${FLASH_RC} -ne 0 ]] && echo "$FLASH_OUT" | grep -q "is not a block device"; then
+    log_pass "kurogane flash --dry-run /dev/null rejected non-block target (rc=${FLASH_RC})"
 else
-    log_fail "kurogane flash dry-run failed"
+    echo "$FLASH_OUT" >&2
+    log_fail "kurogane flash --dry-run did not reject /dev/null (rc=${FLASH_RC})"
 fi
 
 CAN_RUN_QEMU=false
@@ -98,7 +103,9 @@ fi
 echo "==> Test 6: Running appliance in QEMU via declarative runner..."
 if [[ "$CAN_RUN_QEMU" = true ]]; then
     RUN_LOG=$(./kurogane run recipes/browser-dillo.yaml --test 2>&1 || true)
-    if echo "$RUN_LOG" | grep -Eq "Cartridge verification completed for.*dillo|CARTRIDGE VERIFICATION FOR dillo SUCCEEDED|\[TEST-PASS\] Appliance verification completed"; then
+    if echo "$RUN_LOG" | grep -q "Cartridge image not found"; then
+        log_skip "Cartridge image not built for recipes/browser-dillo.yaml; skipped live QEMU boot test"
+    elif echo "$RUN_LOG" | grep -Eq "Cartridge verification completed for.*dillo|CARTRIDGE VERIFICATION FOR dillo SUCCEEDED|\[TEST-PASS\] Appliance verification completed"; then
         log_pass "Appliance booted via modular stage runner and passed verification in QEMU"
     else
         echo "$RUN_LOG" >&2
@@ -109,55 +116,72 @@ else
 fi
 
 # Test 7: Universal ALSA dmix Platform Configuration
-echo "==> Test 7: Checking universal ALSA dmix configuration in hardware stage..."
-if grep -q "pcm.dmixer" crates/kurogane-init/src/main.rs && grep -q "type dmix" crates/kurogane-init/src/main.rs; then
-    log_pass "Universal ALSA multi-stream dmix multiplexing is configured in crates/kurogane-init/src/main.rs"
+echo "==> Test 7: Checking universal ALSA dmix configuration in hardware.rs..."
+if grep -q "pcm.dmixer" crates/kurogane-init/src/hardware.rs && grep -q "type dmix" crates/kurogane-init/src/hardware.rs; then
+    log_pass "Universal ALSA multi-stream dmix multiplexing is configured in crates/kurogane-init/src/hardware.rs"
 else
-    log_fail "Universal ALSA dmix configuration missing from crates/kurogane-init/src/main.rs"
+    log_fail "Universal ALSA dmix configuration missing from crates/kurogane-init/src/hardware.rs"
 fi
 
 # Test 8: New Workstation Appliance Execution (Foot & MPV)
 echo "==> Test 8: Verifying Foot & MPV workstation appliances..."
 if [[ "$CAN_RUN_QEMU" = true ]]; then
     FOOT_LOG=$(./kurogane run recipes/terminal-foot.yaml --test 2>&1 || true)
-    if echo "$FOOT_LOG" | grep -Eq "foot|TEST-PASS|Appliance verification completed"; then
+    if echo "$FOOT_LOG" | grep -q "Cartridge image not found"; then
+        log_skip "Cartridge image not built for recipes/terminal-foot.yaml"
+    elif echo "$FOOT_LOG" | grep -Eq "\[TEST-PASS\]|Appliance verification completed"; then
         log_pass "Foot terminal appliance passed boot verification"
     else
+        echo "$FOOT_LOG" >&2
         log_fail "Foot terminal appliance failed verification"
     fi
 
     MPV_LOG=$(./kurogane run recipes/media-mpv.yaml --test 2>&1 || true)
-    if echo "$MPV_LOG" | grep -Eq "mpv|TEST-PASS|Appliance verification completed"; then
+    if echo "$MPV_LOG" | grep -q "Cartridge image not found"; then
+        log_skip "Cartridge image not built for recipes/media-mpv.yaml"
+    elif echo "$MPV_LOG" | grep -Eq "\[TEST-PASS\]|Appliance verification completed"; then
         log_pass "MPV multimedia appliance passed boot verification"
     else
+        echo "$MPV_LOG" >&2
         log_fail "MPV multimedia appliance failed verification"
     fi
 
     VLC_LOG=$(./kurogane run recipes/media-vlc.yaml --test 2>&1 || true)
-    if echo "$VLC_LOG" | grep -Eq "vlc|TEST-PASS|Appliance verification completed"; then
+    if echo "$VLC_LOG" | grep -q "Cartridge image not found"; then
+        log_skip "Cartridge image not built for recipes/media-vlc.yaml"
+    elif echo "$VLC_LOG" | grep -Eq "\[TEST-PASS\]|Appliance verification completed"; then
         log_pass "VLC media player appliance passed boot verification"
     else
+        echo "$VLC_LOG" >&2
         log_fail "VLC media player appliance failed verification"
     fi
 else
     log_skip "QEMU or kernel not available in runner environment; skipped Foot/MPV/VLC boot tests"
 fi
 
-# Test 9: Mode 2 Dynamic Hub Initializer Dry-Run (Task 11)
-echo "==> Test 9: Testing Dynamic Hub initializer in dry-run mode..."
-if ./kurogane init-hub --dry-run /dev/null | grep -q "DRY RUN SUCCESS"; then
-    log_pass "kurogane init-hub --dry-run /dev/null calculated partition layout and payload structure"
+# Test 9: Mode 2 Dynamic Hub Initializer Dry-Run Safety Rejection (Task 11)
+echo "==> Test 9: Verifying init-hub --dry-run rejects non-block targets..."
+set +e
+HUB_DRY_OUT=$(./kurogane init-hub --dry-run /dev/null 2>&1)
+HUB_DRY_RC=$?
+set -e
+if [[ ${HUB_DRY_RC} -ne 0 ]] && echo "$HUB_DRY_OUT" | grep -q "is not a block device"; then
+    log_pass "kurogane init-hub --dry-run /dev/null rejected non-block target (rc=${HUB_DRY_RC})"
 else
-    log_fail "kurogane init-hub dry-run failed"
+    echo "$HUB_DRY_OUT" >&2
+    log_fail "kurogane init-hub --dry-run did not reject /dev/null (rc=${HUB_DRY_RC})"
 fi
 
 # Test 10: Developer Workstation Duo with dwl (Task 13)
 echo "==> Test 10: Verifying Developer Workstation Duo (Foot + Browser on dwl)..."
 if [[ "$CAN_RUN_QEMU" = true ]]; then
     WORKSTATION_LOG=$(./kurogane run recipes/experimental/workstation-dev.yaml --test 2>&1 || true)
-    if echo "$WORKSTATION_LOG" | grep -Eq "workstation-session|dwl|TEST-PASS|Appliance verification completed"; then
-        log_pass "Workstation Duo appliance passed boot verification on dwl compositor"
+    if echo "$WORKSTATION_LOG" | grep -q "Cartridge image not found"; then
+        log_skip "Cartridge image not built for recipes/experimental/workstation-dev.yaml"
+    elif echo "$WORKSTATION_LOG" | grep -Eq "\[TEST-PASS\]|Appliance verification completed"; then
+        log_pass "Workstation Duo appliance passed boot verification"
     else
+        echo "$WORKSTATION_LOG" >&2
         log_fail "Workstation Duo appliance failed verification"
     fi
 else
@@ -183,9 +207,12 @@ fi
 echo "==> Test 12: Verifying i3-Style Workstation (Foot + Dillo on Sway)..."
 if [[ "$CAN_RUN_QEMU" = true ]]; then
     I3_LOG=$(./kurogane run recipes/experimental/workstation-i3.yaml --test 2>&1 || true)
-    if echo "$I3_LOG" | grep -Eq "sway|TEST-PASS|Appliance verification completed"; then
+    if echo "$I3_LOG" | grep -q "Cartridge image not found"; then
+        log_skip "Cartridge image not built for recipes/experimental/workstation-i3.yaml"
+    elif echo "$I3_LOG" | grep -Eq "\[TEST-PASS\]|Appliance verification completed"; then
         log_pass "i3-Style Workstation appliance passed boot verification on sway compositor"
     else
+        echo "$I3_LOG" >&2
         log_fail "i3-Style Workstation appliance failed verification"
     fi
 else
@@ -196,9 +223,12 @@ fi
 echo "==> Test 13: Verifying Flagship Workstation-Full (Chromium + Foot + MPV on Labwc)..."
 if [[ "$CAN_RUN_QEMU" = true ]]; then
     FULL_LOG=$(./kurogane run recipes/experimental/workstation-full.yaml --test 2>&1 || true)
-    if echo "$FULL_LOG" | grep -Eq "labwc|sway|TEST-PASS|Appliance verification completed"; then
+    if echo "$FULL_LOG" | grep -q "Cartridge image not found"; then
+        log_skip "Cartridge image not built for recipes/experimental/workstation-full.yaml"
+    elif echo "$FULL_LOG" | grep -Eq "\[TEST-PASS\]|Appliance verification completed"; then
         log_pass "Flagship Workstation-Full passed boot verification with Chromium and Labwc"
     else
+        echo "$FULL_LOG" >&2
         log_fail "Flagship Workstation-Full appliance failed verification"
     fi
 else

@@ -50,6 +50,38 @@ impl MonotonicTimer {
         }
     }
 
+    /// Blocks until the armed timer fires (zero busy-wait via `poll(2)` on timerfd).
+    pub fn wait_blocking(&mut self) -> Result<bool, KuroganeError> {
+        let mut pfd = libc::pollfd {
+            fd: self.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            if rc > 0 {
+                return self.ack();
+            }
+            if rc < 0 && nix::errno::Errno::last() == nix::errno::Errno::EINTR {
+                continue;
+            }
+            return Err(KuroganeError::HardwareError("poll on timerfd failed"));
+        }
+    }
+
+    /// Sleeps for `duration` using `CLOCK_MONOTONIC` timerfd + `poll(2)`.
+    pub fn sleep(duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        if let Ok(mut timer) = Self::new() {
+            if timer.arm_oneshot(duration).is_ok() && timer.wait_blocking().is_ok() {
+                return;
+            }
+        }
+        std::thread::sleep(duration);
+    }
+
     /// Returns the raw file descriptor.
     pub fn as_raw_fd(&self) -> RawFd {
         self.tfd.as_fd().as_raw_fd()
@@ -71,14 +103,13 @@ mod tests {
         // No expirations initially
         assert!(!timer.ack().unwrap());
 
-        // Arm 10ms one-shot
+        // Arm 10ms one-shot and wait directly on timerfd without thread::sleep
         timer
             .arm_oneshot(Duration::from_millis(10))
             .expect("arm timer");
-        std::thread::sleep(Duration::from_millis(25));
-
-        // After sleeping, ack should report true
-        let expired = timer.ack().expect("ack timer");
+        let expired = timer.wait_blocking().expect("wait timerfd");
         assert!(expired);
+        // Subsequent non-blocking ack must be false until re-armed
+        assert!(!timer.ack().unwrap());
     }
 }

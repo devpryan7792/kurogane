@@ -118,25 +118,66 @@ pub fn monotonic_nanos() -> u64 {
         .saturating_add(ts.tv_nsec.max(0) as u64)
 }
 
-/// Per-slot sequence lock wrapper for sound concurrent reads/writes without UB.
-/// Layout is identical to `TraceEntry` plus an 8-byte atomic generation counter.
+/// Per-slot atomic sequence lock wrapper for sound concurrent reads/writes without data-race UB.
+/// Every word of the 48-byte `TraceEntry` is stored inside `[AtomicU64; 6]`.
 #[repr(C)]
 struct RecorderSlot {
     /// Even = quiescent (readable), odd = write in progress.
-    /// Value `(seq + 1) * 2` identifies the committed entry for sequence `seq`.
+    /// Quiescent value `(seq + 1) * 2` identifies the committed entry for logical sequence `seq`.
     seq: AtomicU64,
-    entry: std::cell::UnsafeCell<TraceEntry>,
+    words: [AtomicU64; 6],
 }
-
-unsafe impl Send for RecorderSlot {}
-unsafe impl Sync for RecorderSlot {}
 
 impl Default for RecorderSlot {
     fn default() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            entry: std::cell::UnsafeCell::new(TraceEntry::default()),
+            words: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
         }
+    }
+}
+
+#[inline]
+fn encode_entry(entry: &TraceEntry) -> [u64; 6] {
+    let mut raw = [0u8; 48];
+    raw[0..8].copy_from_slice(&entry.timestamp_ns.to_ne_bytes());
+    raw[8] = entry.subsystem;
+    raw[9] = entry._pad0;
+    raw[10..12].copy_from_slice(&entry.event_code.to_ne_bytes());
+    raw[12..16].copy_from_slice(&entry._pad1.to_ne_bytes());
+    raw[16..48].copy_from_slice(&entry.payload);
+    [
+        u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+        u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+        u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
+        u64::from_ne_bytes(raw[24..32].try_into().unwrap()),
+        u64::from_ne_bytes(raw[32..40].try_into().unwrap()),
+        u64::from_ne_bytes(raw[40..48].try_into().unwrap()),
+    ]
+}
+
+#[inline]
+fn decode_entry(words: [u64; 6]) -> TraceEntry {
+    let mut raw = [0u8; 48];
+    for (i, w) in words.iter().enumerate() {
+        raw[i * 8..(i + 1) * 8].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut payload = [0u8; 32];
+    payload.copy_from_slice(&raw[16..48]);
+    TraceEntry {
+        timestamp_ns: u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+        subsystem: raw[8],
+        _pad0: raw[9],
+        event_code: u16::from_ne_bytes(raw[10..12].try_into().unwrap()),
+        _pad1: u32::from_ne_bytes(raw[12..16].try_into().unwrap()),
+        payload,
     }
 }
 
@@ -208,12 +249,13 @@ impl FlightRecorder {
                     "Flight recorder size overflow",
                 ))?;
 
-        // Open or create the binary file without truncating existing valid logs.
+        // Open or create the binary file without following symlinks (`O_NOFOLLOW`).
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
             .mode(0o660)
             .open(path)
             .map_err(|_| {
@@ -221,78 +263,88 @@ impl FlightRecorder {
             })?;
 
         let fd = file.as_raw_fd();
-
-        let metadata = file
-            .metadata()
-            .map_err(|_| KuroganeError::FlightRecorderError("Failed to read file metadata"))?;
-
-        let is_new = metadata.len() < total_size as u64;
-
-        if is_new {
-            let res = unsafe { libc::ftruncate(fd, total_size as libc::off_t) };
-            if res != 0 {
-                return Err(KuroganeError::FlightRecorderError(
-                    "Failed to truncate flight recorder file",
-                ));
-            }
-        }
-
-        // mmap MAP_SHARED
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                total_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-
-        if ptr == libc::MAP_FAILED {
+        if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
             return Err(KuroganeError::FlightRecorderError(
-                "Failed to mmap flight recorder file",
+                "Failed to lock flight recorder file for initialization",
             ));
         }
 
-        let ptr = ptr as *mut u8;
+        let init_res = (|| -> Result<Self, KuroganeError> {
+            let metadata = file
+                .metadata()
+                .map_err(|_| KuroganeError::FlightRecorderError("Failed to read file metadata"))?;
 
-        let effective_capacity = unsafe {
-            let header_ptr = ptr as *mut FlightRecorderHeader;
-            let max_slots_in_mapping = (total_size - header_size) / slot_size;
-            let stored_cap = (*header_ptr).capacity as usize;
-            let needs_init = is_new
-                || (*header_ptr).magic != FLIGHT_RECORDER_MAGIC
-                || (*header_ptr).version != FLIGHT_RECORDER_VERSION
-                || stored_cap == 0
-                || stored_cap > max_slots_in_mapping
-                || stored_cap != cap;
+            let is_new = metadata.len() < total_size as u64;
 
-            if needs_init {
-                (*header_ptr).magic = FLIGHT_RECORDER_MAGIC;
-                (*header_ptr).version = FLIGHT_RECORDER_VERSION;
-                (*header_ptr).capacity = cap as u32;
-                (*header_ptr)._pad = 0;
-                std::ptr::write(&mut (*header_ptr).write_index, AtomicU64::new(0));
-                std::ptr::write(&mut (*header_ptr).committed_index, AtomicU64::new(0));
-
-                let slots_ptr = ptr.add(header_size) as *mut RecorderSlot;
-                for i in 0..cap {
-                    std::ptr::write(slots_ptr.add(i), RecorderSlot::default());
+            if is_new {
+                let res = unsafe { libc::ftruncate(fd, total_size as libc::off_t) };
+                if res != 0 {
+                    return Err(KuroganeError::FlightRecorderError(
+                        "Failed to truncate flight recorder file",
+                    ));
                 }
-                cap
-            } else {
-                stored_cap
             }
-        };
 
-        Ok(Self {
-            store: BackingStore::Mmap {
-                ptr,
-                len: total_size,
-                capacity: effective_capacity,
-            },
-        })
+            // mmap MAP_SHARED
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                )
+            };
+
+            if ptr == libc::MAP_FAILED {
+                return Err(KuroganeError::FlightRecorderError(
+                    "Failed to mmap flight recorder file",
+                ));
+            }
+
+            let ptr = ptr as *mut u8;
+
+            let effective_capacity = unsafe {
+                let header_ptr = ptr as *mut FlightRecorderHeader;
+                let max_slots_in_mapping = (total_size - header_size) / slot_size;
+                let stored_cap = (*header_ptr).capacity as usize;
+                let needs_init = is_new
+                    || (*header_ptr).magic != FLIGHT_RECORDER_MAGIC
+                    || (*header_ptr).version != FLIGHT_RECORDER_VERSION
+                    || stored_cap == 0
+                    || stored_cap > max_slots_in_mapping
+                    || stored_cap != cap;
+
+                if needs_init {
+                    (*header_ptr).magic = FLIGHT_RECORDER_MAGIC;
+                    (*header_ptr).version = FLIGHT_RECORDER_VERSION;
+                    (*header_ptr).capacity = cap as u32;
+                    (*header_ptr)._pad = 0;
+                    std::ptr::write(&mut (*header_ptr).write_index, AtomicU64::new(0));
+                    std::ptr::write(&mut (*header_ptr).committed_index, AtomicU64::new(0));
+
+                    let slots_ptr = ptr.add(header_size) as *mut RecorderSlot;
+                    for i in 0..cap {
+                        std::ptr::write(slots_ptr.add(i), RecorderSlot::default());
+                    }
+                    cap
+                } else {
+                    stored_cap
+                }
+            };
+
+            Ok(Self {
+                store: BackingStore::Mmap {
+                    ptr,
+                    len: total_size,
+                    capacity: effective_capacity,
+                },
+            })
+        })();
+
+        let _ = unsafe { libc::flock(fd, libc::LOCK_UN) };
+        init_res
     }
 
     /// Automatically opens standard flight recorder path (`/dev/shm/kurogane_flight_recorder.bin`),
@@ -344,7 +396,9 @@ impl FlightRecorder {
         self.len() == 0
     }
 
-    /// Records an event into the circular ring buffer using a sound per-slot sequence lock.
+    /// Records an event into the circular ring buffer using a sound atomic per-slot sequence lock.
+    /// Prevents stalled writers from clobbering newer wrapped entries and advances `committed_index`
+    /// only across contiguous completed slots (zero gaps, zero non-atomic data races).
     pub fn record(&self, subsystem: Subsystem, event_code: u16, payload: &[u8]) {
         let timestamp_ns = monotonic_nanos();
         let header = self.header();
@@ -352,6 +406,7 @@ impl FlightRecorder {
         let cap = slots.len() as u64;
         let seq = header.write_index.fetch_add(1, Ordering::AcqRel);
         let slot_idx = (seq % cap) as usize;
+        let target_tag = seq.wrapping_add(1).wrapping_mul(2);
 
         let mut fixed_payload = [0u8; 32];
         let copy_len = payload.len().min(32);
@@ -365,13 +420,17 @@ impl FlightRecorder {
             _pad1: 0,
             payload: fixed_payload,
         };
+        let words = encode_entry(&entry);
 
         let slot = &slots[slot_idx];
-        // Wait until this slot is not currently being written by a wrapping producer.
         loop {
             let cur = slot.seq.load(Ordering::Acquire);
-            if cur % 2 == 0
-                && slot
+            if cur % 2 == 0 {
+                // If a newer wrapped writer already committed this slot, do not overwrite it.
+                if cur != 0 && (cur / 2) > seq.wrapping_add(1) {
+                    break;
+                }
+                if slot
                     .seq
                     .compare_exchange_weak(
                         cur,
@@ -380,21 +439,40 @@ impl FlightRecorder {
                         Ordering::Acquire,
                     )
                     .is_ok()
-            {
-                unsafe {
-                    std::ptr::write(slot.entry.get(), entry);
+                {
+                    for (dst, &val) in slot.words.iter().zip(words.iter()) {
+                        dst.store(val, Ordering::Relaxed);
+                    }
+                    std::sync::atomic::fence(Ordering::Release);
+                    slot.seq.store(target_tag, Ordering::Release);
+                    break;
                 }
-                // Release store marks slot quiescent and publishes completed entry.
-                slot.seq.store(cur.wrapping_add(2), Ordering::Release);
-                break;
             }
             std::hint::spin_loop();
         }
 
-        // Advance committed_index monotonically so readers never observe unwritten tail slots.
-        let _ = header
-            .committed_index
-            .fetch_max(seq.wrapping_add(1), Ordering::Release);
+        // Advance committed_index contiguously so readers never observe unwritten earlier slots.
+        loop {
+            let committed = header.committed_index.load(Ordering::Acquire);
+            let next_idx = (committed % cap) as usize;
+            let next_tag = slots[next_idx].seq.load(Ordering::Acquire);
+            if next_tag != 0 && next_tag % 2 == 0 && (next_tag / 2) >= committed.wrapping_add(1) {
+                if header
+                    .committed_index
+                    .compare_exchange_weak(
+                        committed,
+                        committed.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     /// Records a string message event into the flight recorder without heap allocation.
@@ -403,7 +481,7 @@ impl FlightRecorder {
         self.record(subsystem, event_code, message.as_bytes());
     }
 
-    /// Reads a single slot consistently using its sequence lock.
+    /// Reads a single slot consistently using purely atomic word loads (zero data-race UB).
     fn read_slot_consistent(slot: &RecorderSlot) -> Option<TraceEntry> {
         for _ in 0..64 {
             let before = slot.seq.load(Ordering::Acquire);
@@ -414,11 +492,14 @@ impl FlightRecorder {
                 std::hint::spin_loop();
                 continue;
             }
-            let entry = unsafe { std::ptr::read_volatile(slot.entry.get()) };
+            let mut words = [0u64; 6];
+            for (dst, src) in words.iter_mut().zip(slot.words.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
             std::sync::atomic::fence(Ordering::Acquire);
             let after = slot.seq.load(Ordering::Acquire);
             if before == after {
-                return Some(entry);
+                return Some(decode_entry(words));
             }
         }
         None
@@ -584,15 +665,17 @@ mod tests {
 
     #[test]
     fn test_lock_free_concurrency_stress() {
+        use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
-        let fr = Arc::new(FlightRecorder::new_in_memory(1024));
-        let num_threads = 8;
+        let fr = Arc::new(FlightRecorder::new_in_memory(64));
+        let done = Arc::new(AtomicBool::new(false));
+        let num_writers = 8;
         let iters_per_thread = 500;
 
-        let mut handles = Vec::new();
-        for t in 0..num_threads {
+        let mut writers = Vec::new();
+        for t in 0..num_writers {
             let fr_clone = Arc::clone(&fr);
-            handles.push(thread::spawn(move || {
+            writers.push(thread::spawn(move || {
                 for i in 0..iters_per_thread {
                     let msg = format!("t{}_i{}", t, i);
                     fr_clone.record_str(Subsystem::WaylandProxy, (t * 1000 + i) as u16, &msg);
@@ -600,11 +683,50 @@ mod tests {
             }));
         }
 
-        for h in handles {
-            h.join().unwrap();
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let fr_clone = Arc::clone(&fr);
+            let done_clone = Arc::clone(&done);
+            readers.push(thread::spawn(move || {
+                while !done_clone.load(Ordering::Acquire) {
+                    let entries = fr_clone.dump_entries();
+                    for e in entries {
+                        assert_eq!(e.subsystem, Subsystem::WaylandProxy as u8);
+                        assert!(e.timestamp_ns > 0);
+                        let s = e.payload_as_str();
+                        assert!(
+                            s.starts_with('t') && s.contains("_i"),
+                            "torn payload: {:?}",
+                            s
+                        );
+                    }
+                }
+            }));
         }
 
-        assert_eq!(fr.len(), (num_threads * iters_per_thread) as u64);
+        for h in writers {
+            h.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        assert_eq!(fr.len(), (num_writers * iters_per_thread) as u64);
+    }
+
+    #[test]
+    fn test_open_or_create_rejects_symlink() {
+        let pid = std::process::id();
+        let real = format!("/tmp/test_kurogane_fr_real_{}.bin", pid);
+        let link = format!("/tmp/test_kurogane_fr_link_{}.bin", pid);
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&real);
+        std::fs::write(&real, b"").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(FlightRecorder::open_or_create(&link, 16).is_err());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&real);
     }
 
     #[test]

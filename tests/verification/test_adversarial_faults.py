@@ -87,12 +87,15 @@ def test_verity_bit_flip_fault():
 
 def test_banned_syscall_sigsys():
     print("==> [Layer 4 / Adversarial] Testing Seccomp-BPF Banned Syscall Termination (SIGSYS)...")
-    banned = ["ptrace", "reboot", "keyctl", "bpf", "io_uring"]
+    banned = ["ptrace", "reboot", "keyctl", "bpf", "io_uring", "unshare", "setns", "userfaultfd", "mount", "clone_newuser", "tiocsti"]
     for sc in banned:
         res = subprocess.run([str(INIT_BIN), "--test-seccomp", sc], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         # Process must be killed with SIGSYS (exit code -31 or 128+31=159)
         assert res.returncode in (-31, 159, 128 + 31), f"Syscall '{sc}' was not killed: return code {res.returncode}"
         print(f"  [PASS] Syscall '{sc}' cleanly terminated with SIGSYS (code: {res.returncode})")
+    res_c3 = subprocess.run([str(INIT_BIN), "--test-seccomp", "clone3"], capture_output=True, text=True)
+    assert res_c3.returncode == 0 and "CLONE3_ENOSYS_BLOCKED" in res_c3.stdout, f"clone3 not blocked with ENOSYS: {res_c3.stdout} {res_c3.stderr}"
+    print("  [PASS] Syscall 'clone3' cleanly rejected with ENOSYS")
 
 def main():
     print("=" * 65)

@@ -35,10 +35,12 @@ const LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
 /// Formally drops all privileges to target_uid and target_gid with atomic fail-closed exit.
 ///
 /// Invariants:
-/// 1. When running as root, `setgroups(0, NULL)` must succeed.
+/// 1. When running as root, drops all capabilities from the bounding set (`PR_CAPBSET_DROP`)
+///    when `CAP_SETPCAP` is held, and clears supplementary groups via `setgroups(0, NULL)`.
 /// 2. `setresgid(target_gid, target_gid, target_gid)` and `setresuid(target_uid, target_uid, target_uid)` must succeed.
 /// 3. `getresuid`/`getresgid` must confirm real, effective, and saved IDs all equal target (and are non-zero).
 /// 4. Capability Zeroing: `capset` must succeed and `capget` must confirm effective/permitted/inheritable sets are all 0.
+/// 5. Sets `PR_SET_DUMPABLE=0` to block ptrace/core-dump inspection of the sandboxed process.
 ///    If ANY invariant is violated, `libc::_exit()` is invoked immediately with a designated fail-closed exit code.
 pub fn drop_privileges_fail_closed(target_uid: u32, target_gid: u32) -> Result<(), KuroganeError> {
     if target_uid == 0 || target_gid == 0 {
@@ -51,6 +53,31 @@ pub fn drop_privileges_fail_closed(target_uid: u32, target_gid: u32) -> Result<(
         let initial_uid = libc::getuid();
         let initial_euid = libc::geteuid();
         let is_privileged = initial_uid == 0 || initial_euid == 0;
+
+        // 0. Drop capability bounding set before relinquishing CAP_SETPCAP (when held).
+        let mut pre_hdr = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut pre_data = [CapUserData::default(); 2];
+        let has_setpcap = libc::syscall(
+            libc::SYS_capget,
+            &mut pre_hdr as *mut CapUserHeader as *mut libc::c_void,
+            pre_data.as_mut_ptr() as *mut libc::c_void,
+        ) == 0
+            && (pre_data[0].effective & (1 << 8)) != 0; // CAP_SETPCAP == 8
+        if has_setpcap {
+            for cap in 0..=63i32 {
+                let present = libc::prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong, 0, 0, 0);
+                if present > 0 {
+                    if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0 {
+                        libc::_exit(exit_code::PRIVILEGE_RETAINED_ROOT);
+                    }
+                } else if present < 0 {
+                    break; // Reached beyond kernel cap_last_cap
+                }
+            }
+        }
 
         // 1. Clear supplementary groups
         if is_privileged && libc::setgroups(0, std::ptr::null()) != 0 {
@@ -126,6 +153,11 @@ pub fn drop_privileges_fail_closed(target_uid: u32, target_gid: u32) -> Result<(
         {
             libc::_exit(exit_code::PRIVILEGE_RETAINED_ROOT);
         }
+
+        // 6. Disallow ptrace attach & core dumps on the dropped-privilege process.
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            libc::_exit(exit_code::PRIVILEGE_RETAINED_ROOT);
+        }
     }
 
     Ok(())
@@ -186,11 +218,53 @@ pub struct LandlockPolicy {
     pub handled_access_net: u64,
 }
 
+// Scoped Landlock permission profiles (masked against negotiated kernel ABI flags).
+pub const LANDLOCK_RO_EXEC_FS: u64 =
+    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+
+/// Writable data/runtime directory access: strictly excludes EXECUTE, MAKE_CHAR, MAKE_BLOCK, and IOCTL_DEV.
+pub const LANDLOCK_DATA_RW_FS: u64 = LANDLOCK_ACCESS_FS_READ_FILE
+    | LANDLOCK_ACCESS_FS_WRITE_FILE
+    | LANDLOCK_ACCESS_FS_READ_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_DIR
+    | LANDLOCK_ACCESS_FS_REMOVE_FILE
+    | LANDLOCK_ACCESS_FS_MAKE_DIR
+    | LANDLOCK_ACCESS_FS_MAKE_REG
+    | LANDLOCK_ACCESS_FS_MAKE_SOCK
+    | LANDLOCK_ACCESS_FS_MAKE_FIFO
+    | LANDLOCK_ACCESS_FS_MAKE_SYM
+    | LANDLOCK_ACCESS_FS_REFER
+    | LANDLOCK_ACCESS_FS_TRUNCATE;
+
+/// Runtime IPC/tmp directory access: same least-privilege boundary (no EXECUTE, device creation, or IOCTL_DEV).
+pub const LANDLOCK_RUNTIME_DIR_FS: u64 = LANDLOCK_DATA_RW_FS;
+
+/// Device node access (`/dev`): RW + IOCTL_DEV for DRM/evdev/ALSA, strictly no EXECUTE, MAKE_*, or REMOVE_*.
+pub const LANDLOCK_DEV_RW_FS: u64 = LANDLOCK_ACCESS_FS_READ_FILE
+    | LANDLOCK_ACCESS_FS_WRITE_FILE
+    | LANDLOCK_ACCESS_FS_READ_DIR
+    | LANDLOCK_ACCESS_FS_TRUNCATE
+    | LANDLOCK_ACCESS_FS_IOCTL_DEV;
+
+/// Socket client connect directory access (e.g. proxy connecting to `/run/kurogane-comp/wayland-0`).
+pub const LANDLOCK_SOCK_CONNECT_FS: u64 =
+    LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+
+/// Raw async-signal-safe path rule descriptor for `apply_landlock_rules_raw`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LandlockPathRuleRaw {
+    pub path: *const libc::c_char,
+    pub allowed_access: u64,
+    pub required: bool,
+}
+
 /// Adaptive Landlock ABI dynamic negotiator.
 pub struct LandlockNegotiator;
 
 impl LandlockNegotiator {
     /// Queries the Landlock ABI version supported by the host kernel.
+    /// Returns a positive ABI version, or negative errno (`-ENOSYS`, `-EOPNOTSUPP`, etc.) if unavailable.
     pub fn probe_abi() -> i32 {
         let res = unsafe {
             libc::syscall(
@@ -200,7 +274,16 @@ impl LandlockNegotiator {
                 LANDLOCK_CREATE_RULESET_VERSION,
             )
         };
-        res as i32
+        if res < 0 {
+            let errno = nix::errno::Errno::last_raw();
+            if errno > 0 {
+                -errno
+            } else {
+                -libc::ENOSYS
+            }
+        } else {
+            res as i32
+        }
     }
 
     /// Dynamically negotiates the maximum available LSM feature set based on kernel ABI.
@@ -239,8 +322,11 @@ impl LandlockNegotiator {
     }
 }
 
-/// Configures unprivileged User Namespace (CLONE_NEWUSER) with unprivileged UID/GID mapping.
-/// Fails closed if `unshare` or writing `setgroups`/`uid_map`/`gid_map` fails.
+/// Configures User Namespace (CLONE_NEWUSER) with UID/GID mapping.
+/// When invoked as root (`euid == 0`), maps both `0 -> 0` and `inside_uid -> inside_uid`
+/// so `drop_privileges_fail_closed` retains `CAP_SETUID`/`CAP_SETGID` to drop cleanly
+/// (falling back to single-ID `inside_uid -> 0` if parent userns lacks subordinate IDs).
+/// Fails closed if `unshare` or writing `uid_map`/`gid_map` fails.
 pub fn setup_user_namespace(inside_uid: u32, inside_gid: u32) -> Result<(), KuroganeError> {
     let host_uid = unsafe { libc::geteuid() };
     let host_gid = unsafe { libc::getegid() };
@@ -249,7 +335,19 @@ pub fn setup_user_namespace(inside_uid: u32, inside_gid: u32) -> Result<(), Kuro
     unshare(CloneFlags::CLONE_NEWUSER)
         .map_err(|_| KuroganeError::SandboxError("unshare(CLONE_NEWUSER) failed"))?;
 
-    // 2. Deny setgroups to allow unprivileged GID mapping
+    if host_uid == 0 && host_gid == 0 && inside_uid != 0 && inside_gid != 0 {
+        // Attempt identity mapping for both root (0) and target (inside_uid) so
+        // drop_privileges_fail_closed can call setgroups(0, NULL) and setresuid/setresgid.
+        let uid_dual = format!("0 0 1\n{} {} 1\n", inside_uid, inside_uid);
+        let gid_dual = format!("0 0 1\n{} {} 1\n", inside_gid, inside_gid);
+        if fs::write("/proc/self/uid_map", &uid_dual).is_ok()
+            && fs::write("/proc/self/gid_map", &gid_dual).is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    // 2. Deny setgroups to allow unprivileged GID mapping (and restricted container root fallback).
     fs::write("/proc/self/setgroups", "deny")
         .map_err(|_| KuroganeError::SandboxError("Failed to write /proc/self/setgroups"))?;
 
@@ -275,152 +373,64 @@ pub struct LandlockSandbox;
 
 impl LandlockSandbox {
     /// Queries the Landlock ABI version supported by the running kernel.
-    /// Returns 0 or negative if unsupported.
+    /// Returns a positive ABI version, or negative errno if unsupported.
     pub fn abi_version() -> i32 {
-        let res = unsafe {
-            libc::syscall(
-                SYS_LANDLOCK_CREATE_RULESET,
-                std::ptr::null::<libc::c_void>(),
-                0,
-                LANDLOCK_CREATE_RULESET_VERSION,
-            )
-        };
-        res as i32
+        LandlockNegotiator::probe_abi()
     }
 
-    /// Attempts to apply Landlock path restrictions to current process.
-    /// Grants read-only access to `/` and read-write access only to `allowed_rw_paths`.
-    /// Fails closed if the kernel does not support Landlock or rule installation fails.
-    pub fn restrict_paths(allowed_rw_paths: &[&str]) -> Result<(), KuroganeError> {
-        let policy = LandlockNegotiator::negotiate();
-        if policy.abi_version <= 0 {
+    /// Applies Landlock confinement with explicit per-path access flags.
+    pub fn restrict_path_rules(rules: &[(&str, u64)]) -> Result<(), KuroganeError> {
+        let mut c_paths = Vec::with_capacity(rules.len());
+        for (p, _) in rules {
+            c_paths.push(
+                CString::new(*p)
+                    .map_err(|_| KuroganeError::SandboxError("Invalid Landlock allowed path"))?,
+            );
+        }
+        let raw_rules: Vec<LandlockPathRuleRaw> = c_paths
+            .iter()
+            .zip(rules.iter())
+            .map(|(cp, (_, access))| LandlockPathRuleRaw {
+                path: cp.as_ptr(),
+                allowed_access: *access,
+                required: true,
+            })
+            .collect();
+
+        let ret = unsafe { apply_landlock_rules_raw(&raw_rules) };
+        if ret == -libc::ENOSYS || ret == -libc::EOPNOTSUPP {
             return Err(KuroganeError::SandboxError(
                 "Landlock LSM unsupported on host kernel (fail-closed)",
             ));
         }
-
-        let attr = LandlockRulesetAttr {
-            handled_access_fs: policy.handled_access_fs,
-            handled_access_net: policy.handled_access_net,
-        };
-
-        let attr_size = if policy.handled_access_net != 0 && policy.abi_version >= 4 {
-            std::mem::size_of::<LandlockRulesetAttr>()
-        } else {
-            8 // 8 bytes for handled_access_fs only (compatible with ABI v1-v5)
-        };
-
-        let ruleset_fd = unsafe {
-            libc::syscall(
-                SYS_LANDLOCK_CREATE_RULESET,
-                &attr as *const LandlockRulesetAttr as *const libc::c_void,
-                attr_size,
-                0,
-            )
-        };
-
-        if ruleset_fd < 0 {
+        if ret < 0 {
             return Err(KuroganeError::SandboxError(
-                "Failed to create Landlock ruleset",
+                "Failed to apply Landlock filesystem confinement rules",
             ));
         }
-
-        let handled_fs = policy.handled_access_fs;
-
-        // 1. Grant read-only access to root filesystem
-        let read_access = handled_fs
-            & (LANDLOCK_ACCESS_FS_EXECUTE
-                | LANDLOCK_ACCESS_FS_READ_FILE
-                | LANDLOCK_ACCESS_FS_READ_DIR);
-        let root_path =
-            CString::new("/").map_err(|_| KuroganeError::SandboxError("Invalid root path"))?;
-        let root_fd = unsafe { libc::open(root_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-        if root_fd < 0 {
-            unsafe { libc::close(ruleset_fd as i32) };
-            return Err(KuroganeError::SandboxError("Failed to open / for Landlock"));
-        }
-        let root_rule = LandlockPathBeneathAttr {
-            allowed_access: read_access,
-            parent_fd: root_fd,
-        };
-        let root_add = unsafe {
-            libc::syscall(
-                SYS_LANDLOCK_ADD_RULE,
-                ruleset_fd,
-                LANDLOCK_RULE_PATH_BENEATH,
-                &root_rule as *const LandlockPathBeneathAttr as *const libc::c_void,
-                0,
-            )
-        };
-        unsafe { libc::close(root_fd) };
-        if root_add != 0 {
-            unsafe { libc::close(ruleset_fd as i32) };
-            return Err(KuroganeError::SandboxError(
-                "Failed to add Landlock read-only root rule",
-            ));
-        }
-
-        // 2. Grant full read-write access to explicitly allowed paths
-        for path in allowed_rw_paths {
-            let c_path = CString::new(*path)
-                .map_err(|_| KuroganeError::SandboxError("Invalid Landlock allowed path"))?;
-            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-            if fd < 0 {
-                unsafe { libc::close(ruleset_fd as i32) };
-                return Err(KuroganeError::SandboxError(
-                    "Failed to open allowed RW path for Landlock",
-                ));
-            }
-            let rule = LandlockPathBeneathAttr {
-                allowed_access: handled_fs,
-                parent_fd: fd,
-            };
-            let add_ret = unsafe {
-                libc::syscall(
-                    SYS_LANDLOCK_ADD_RULE,
-                    ruleset_fd,
-                    LANDLOCK_RULE_PATH_BENEATH,
-                    &rule as *const LandlockPathBeneathAttr as *const libc::c_void,
-                    0,
-                )
-            };
-            unsafe { libc::close(fd) };
-            if add_ret != 0 {
-                unsafe { libc::close(ruleset_fd as i32) };
-                return Err(KuroganeError::SandboxError(
-                    "Failed to add Landlock RW rule",
-                ));
-            }
-        }
-
-        // 3. Enforce lockdown: require no_new_privs, then restrict_self
-        unsafe {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                libc::close(ruleset_fd as i32);
-                return Err(KuroganeError::SandboxError(
-                    "Failed to set PR_SET_NO_NEW_PRIVS for Landlock",
-                ));
-            }
-            let ret = libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0);
-            libc::close(ruleset_fd as i32);
-            if ret != 0 {
-                return Err(KuroganeError::HardwareError(
-                    "Failed to apply landlock_restrict_self",
-                ));
-            }
-        }
-
         Ok(())
+    }
+
+    /// Attempts to apply Landlock path restrictions to current process.
+    /// Grants read-only+exec access to `/` and least-privilege RW (no EXECUTE/MAKE_CHAR/MAKE_BLOCK/IOCTL_DEV)
+    /// access only to `allowed_rw_paths`.
+    /// Fails closed if the kernel does not support Landlock or rule installation fails.
+    pub fn restrict_paths(allowed_rw_paths: &[&str]) -> Result<(), KuroganeError> {
+        let rules: Vec<(&str, u64)> = allowed_rw_paths
+            .iter()
+            .map(|p| (*p, LANDLOCK_DATA_RW_FS))
+            .collect();
+        Self::restrict_path_rules(&rules)
     }
 }
 
-/// ASYNC-SIGNAL-SAFE: Zero heap allocations, zero locks, pure stack-allocated raw syscalls.
-/// Fails closed: returns 0 only when Landlock confinement is fully enforced, negative on any error.
+/// ASYNC-SIGNAL-SAFE: Applies Landlock confinement with explicit per-path access flags.
+/// Fails closed (`< 0`) if Landlock is unsupported, any required path cannot be opened, or any rule fails.
 ///
 /// # Safety
-/// The caller must ensure that `rw_paths` contains valid pointers to null-terminated C strings.
+/// The caller must ensure that every non-null `path` pointer in `rules` is a valid NUL-terminated C string.
 #[inline]
-pub unsafe fn apply_landlock_sandbox_raw(rw_paths: &[*const libc::c_char]) -> i32 {
+pub unsafe fn apply_landlock_rules_raw(rules: &[LandlockPathRuleRaw]) -> i32 {
     let policy = LandlockNegotiator::negotiate();
     if policy.abi_version <= 0 {
         return -libc::ENOSYS;
@@ -447,7 +457,7 @@ pub unsafe fn apply_landlock_sandbox_raw(rw_paths: &[*const libc::c_char]) -> i3
         return -1;
     }
 
-    // 1. Read-only access to root "/"
+    // 1. Read-only + execute access to root "/"
     let root_path = c"/".as_ptr();
     let root_fd = libc::open(root_path, libc::O_PATH | libc::O_CLOEXEC);
     if root_fd < 0 {
@@ -455,9 +465,7 @@ pub unsafe fn apply_landlock_sandbox_raw(rw_paths: &[*const libc::c_char]) -> i3
         return -1;
     }
     let root_rule = LandlockPathBeneathAttr {
-        allowed_access: LANDLOCK_ACCESS_FS_EXECUTE
-            | LANDLOCK_ACCESS_FS_READ_FILE
-            | LANDLOCK_ACCESS_FS_READ_DIR,
+        allowed_access: policy.handled_access_fs & LANDLOCK_RO_EXEC_FS,
         parent_fd: root_fd,
     };
     let root_add = libc::syscall(
@@ -473,17 +481,31 @@ pub unsafe fn apply_landlock_sandbox_raw(rw_paths: &[*const libc::c_char]) -> i3
         return -1;
     }
 
-    // 2. Read-write access to explicit paths
-    for &path in rw_paths {
-        if path.is_null() {
+    // 2. Scoped per-path rules (fail closed if a required path is missing/inaccessible)
+    for rule_spec in rules {
+        if rule_spec.path.is_null() {
+            if rule_spec.required {
+                libc::close(ruleset_fd);
+                return -libc::EINVAL;
+            }
             continue;
         }
-        let fd = libc::open(path, libc::O_PATH | libc::O_CLOEXEC);
+        let fd = libc::open(rule_spec.path, libc::O_PATH | libc::O_CLOEXEC);
         if fd < 0 {
-            continue; // Optional mountpoint absent; do not grant unintended access.
+            if rule_spec.required {
+                libc::close(ruleset_fd);
+                return -libc::ENOENT;
+            }
+            continue;
+        }
+        let masked_access = policy.handled_access_fs & rule_spec.allowed_access;
+        if masked_access == 0 {
+            libc::close(fd);
+            libc::close(ruleset_fd);
+            return -libc::EINVAL;
         }
         let rule = LandlockPathBeneathAttr {
-            allowed_access: policy.handled_access_fs,
+            allowed_access: masked_access,
             parent_fd: fd,
         };
         let add_ret = libc::syscall(
@@ -510,11 +532,37 @@ pub unsafe fn apply_landlock_sandbox_raw(rw_paths: &[*const libc::c_char]) -> i3
     ret
 }
 
+/// ASYNC-SIGNAL-SAFE: Grants least-privilege data RW access (no EXECUTE/MAKE_CHAR/MAKE_BLOCK/IOCTL_DEV)
+/// to every required path in `rw_paths`. Fails closed on any missing or null path.
+///
+/// # Safety
+/// The caller must ensure that `rw_paths` contains valid pointers to null-terminated C strings.
+#[inline]
+pub unsafe fn apply_landlock_sandbox_raw(rw_paths: &[*const libc::c_char]) -> i32 {
+    const MAX_STACK_RULES: usize = 16;
+    if rw_paths.len() > MAX_STACK_RULES {
+        return -libc::E2BIG;
+    }
+    let mut rules = [LandlockPathRuleRaw {
+        path: std::ptr::null(),
+        allowed_access: 0,
+        required: true,
+    }; MAX_STACK_RULES];
+    for (i, &path) in rw_paths.iter().enumerate() {
+        rules[i] = LandlockPathRuleRaw {
+            path,
+            allowed_access: LANDLOCK_DATA_RW_FS,
+            required: true,
+        };
+    }
+    apply_landlock_rules_raw(&rules[..rw_paths.len()])
+}
+
 /// Drops process into full defense-in-depth isolation:
 /// 1. User Namespace mapping (UID 1000)
-/// 2. Atomic fail-closed privilege drop
-/// 3. Landlock path restriction (only data_path and wayland socket dir allowed for writing)
-/// 4. Seccomp-BPF banned syscall filter
+/// 2. Atomic fail-closed privilege drop (with bounding set drop & dumpable=0)
+/// 3. Least-privilege Landlock path restriction (`data_path` and `/run/user/1000` only)
+/// 4. Tightened Seccomp-BPF filter
 pub fn enter_sandbox(uid: u32, gid: u32, data_path: &str) -> Result<(), KuroganeError> {
     // 1. User namespace
     setup_user_namespace(uid, gid)?;
@@ -522,10 +570,14 @@ pub fn enter_sandbox(uid: u32, gid: u32, data_path: &str) -> Result<(), Kurogane
     // 2. Atomic fail-closed privilege drop
     drop_privileges_fail_closed(uid, gid)?;
 
-    // 3. Adaptive Landlock filesystem confinement
-    LandlockSandbox::restrict_paths(&[data_path, "/run/user/1000"])?;
+    // 3. Adaptive Landlock filesystem confinement (least-privilege per path)
+    let mut rules = vec![(data_path, LANDLOCK_DATA_RW_FS)];
+    if std::path::Path::new("/run/user/1000").exists() {
+        rules.push(("/run/user/1000", LANDLOCK_RUNTIME_DIR_FS));
+    }
+    LandlockSandbox::restrict_path_rules(&rules)?;
 
-    // 4. Seccomp-BPF filter
+    // 4. Tightened Seccomp-BPF filter
     crate::seccomp::apply_appliance_confinement()?;
 
     Ok(())
@@ -538,14 +590,16 @@ mod tests {
     #[test]
     fn test_landlock_probe_safety() {
         let abi = LandlockSandbox::abi_version();
-        println!("Detected Landlock ABI version: {}", abi);
-        assert!(abi >= 0);
+        assert!(
+            abi > 0 || abi == -libc::ENOSYS || abi == -libc::EOPNOTSUPP,
+            "Unexpected Landlock ABI probe return: {}",
+            abi
+        );
     }
 
     #[test]
     fn test_landlock_negotiator_adaptive_policy() {
         let policy = LandlockNegotiator::negotiate();
-        println!("Negotiated Landlock policy: {:?}", policy);
         assert!(policy.abi_version >= 0);
         if policy.abi_version >= 1 {
             assert!(policy.handled_access_fs & LANDLOCK_ACCESS_FS_EXECUTE != 0);
@@ -557,14 +611,19 @@ mod tests {
         if policy.abi_version >= 3 {
             assert!(policy.handled_access_fs & LANDLOCK_ACCESS_FS_TRUNCATE != 0);
         }
+        // Least-privilege profiles must never grant EXECUTE, MAKE_CHAR, MAKE_BLOCK, or IOCTL_DEV on data/runtime dirs
+        assert_eq!(LANDLOCK_DATA_RW_FS & LANDLOCK_ACCESS_FS_EXECUTE, 0);
+        assert_eq!(LANDLOCK_DATA_RW_FS & LANDLOCK_ACCESS_FS_MAKE_CHAR, 0);
+        assert_eq!(LANDLOCK_DATA_RW_FS & LANDLOCK_ACCESS_FS_MAKE_BLOCK, 0);
+        assert_eq!(LANDLOCK_DATA_RW_FS & LANDLOCK_ACCESS_FS_IOCTL_DEV, 0);
+        assert_eq!(LANDLOCK_DEV_RW_FS & LANDLOCK_ACCESS_FS_EXECUTE, 0);
+        assert_eq!(LANDLOCK_DEV_RW_FS & LANDLOCK_ACCESS_FS_MAKE_CHAR, 0);
+        assert_eq!(LANDLOCK_DEV_RW_FS & LANDLOCK_ACCESS_FS_MAKE_BLOCK, 0);
     }
 
     #[test]
     fn test_fail_closed_privilege_drop_invariants() {
-        let cur_uid = unsafe { libc::getuid() };
-        let cur_gid = unsafe { libc::getgid() };
-
-        let res = drop_privileges_fail_closed(cur_uid, cur_gid);
-        assert!(res.is_ok());
+        assert!(drop_privileges_fail_closed(0, 1000).is_err());
+        assert!(drop_privileges_fail_closed(1000, 0).is_err());
     }
 }

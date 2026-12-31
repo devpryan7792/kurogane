@@ -59,7 +59,7 @@ pub struct WaylandMessage<'a> {
 /// A fixed-capacity, zero-allocation container for SCM_RIGHTS file descriptors.
 /// In the Wayland wire protocol, clients transmit shared memory fds and dmabufs
 /// via Unix domain socket control messages (SCM_RIGHTS).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct AncillaryFdBuffer<const MAX_FDS: usize = 32> {
     fds: [std::os::unix::io::RawFd; MAX_FDS],
     len: usize,
@@ -123,8 +123,22 @@ impl<const MAX_FDS: usize> AncillaryFdBuffer<MAX_FDS> {
 
     #[inline]
     pub fn clear(&mut self) {
-        self.fds.fill(-1);
+        for i in 0..self.len {
+            let fd = self.fds[i];
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            self.fds[i] = -1;
+        }
         self.len = 0;
+    }
+}
+
+impl<const MAX_FDS: usize> Drop for AncillaryFdBuffer<MAX_FDS> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -282,13 +296,24 @@ impl<'a> RegistryGlobal<'a> {
 
 pub const MAX_LINEAR_SCRATCH: usize = 4096;
 
+/// Error returned by `WireStreamBuffer::try_next_message` on fatal framing violations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDecodeError {
+    InvalidHeader,
+    FrameTooLarge { size: usize, capacity: usize },
+}
+
 /// Production-grade circular ring buffer for zero-copy streaming reassembly.
-/// Handles arbitrary TCP/Unix stream chunk fragmentation without heap allocation or O(N^2) memory copying.
+/// Handles arbitrary Unix stream chunk fragmentation without O(N^2) memory copying.
+/// Contiguous frames and wrapped frames <= 4096 B payload execute zero-allocation;
+/// larger wrapped frames up to `CAPACITY` (including `MAX_WAYLAND_FRAME_BYTES = 65_535`)
+/// materialize via `overflow_scratch` instead of deadlocking.
 pub struct WireStreamBuffer<const CAPACITY: usize = 8192> {
     buf: [u8; CAPACITY],
     read_idx: usize,
     write_idx: usize,
     linear_scratch: [u8; MAX_LINEAR_SCRATCH],
+    overflow_scratch: Vec<u8>,
 }
 
 pub type CircularStreamBuffer<const CAPACITY: usize = 8192> = WireStreamBuffer<CAPACITY>;
@@ -306,6 +331,7 @@ impl<const CAPACITY: usize> WireStreamBuffer<CAPACITY> {
             read_idx: 0,
             write_idx: 0,
             linear_scratch: [0u8; MAX_LINEAR_SCRATCH],
+            overflow_scratch: Vec::new(),
         }
     }
 
@@ -379,11 +405,12 @@ impl<const CAPACITY: usize> WireStreamBuffer<CAPACITY> {
         self.write_idx = self.write_idx.saturating_add(clamped);
     }
 
-    /// Inspects unconsumed buffer; returns next complete message if fully received.
-    pub fn next_message(&mut self) -> Option<WaylandMessage<'_>> {
+    /// Inspects unconsumed buffer; returns next complete message, `None` if incomplete,
+    /// or `Err` on fatal framing violation (`size < 8` or `size > CAPACITY`).
+    pub fn try_next_message(&mut self) -> Result<Option<WaylandMessage<'_>>, StreamDecodeError> {
         let avail = self.available();
         if avail < WaylandHeader::SIZE {
-            return None;
+            return Ok(None);
         }
 
         let r_pos = self.read_idx % CAPACITY;
@@ -393,11 +420,18 @@ impl<const CAPACITY: usize> WireStreamBuffer<CAPACITY> {
         for (i, b) in hdr_bytes.iter_mut().enumerate() {
             *b = self.buf[(self.read_idx + i) % CAPACITY];
         }
-        let header = WaylandHeader::parse(&hdr_bytes)?;
+        let header = WaylandHeader::parse(&hdr_bytes).ok_or(StreamDecodeError::InvalidHeader)?;
         let msg_size = header.size as usize;
 
+        if msg_size > CAPACITY {
+            return Err(StreamDecodeError::FrameTooLarge {
+                size: msg_size,
+                capacity: CAPACITY,
+            });
+        }
+
         if avail < msg_size {
-            return None; // Message is fragmented; awaiting more bytes from socket
+            return Ok(None); // Message is fragmented; awaiting more bytes from socket
         }
 
         if r_pos + msg_size <= CAPACITY {
@@ -405,25 +439,38 @@ impl<const CAPACITY: usize> WireStreamBuffer<CAPACITY> {
             self.read_idx += msg_size;
             let payload_start = r_pos + WaylandHeader::SIZE;
             let payload_end = r_pos + msg_size;
-            Some(WaylandMessage {
+            Ok(Some(WaylandMessage {
                 header,
                 payload: &self.buf[payload_start..payload_end],
-            })
+            }))
         } else {
-            // Wrapped boundary path: reject if payload exceeds scratch capacity (never silently truncate)
-            let payload_len = msg_size.saturating_sub(WaylandHeader::SIZE);
-            if payload_len > MAX_LINEAR_SCRATCH {
-                return None;
-            }
+            let payload_len = msg_size - WaylandHeader::SIZE;
             self.read_idx += msg_size;
-            for (i, dst) in self.linear_scratch[..payload_len].iter_mut().enumerate() {
-                *dst = self.buf[(r_pos + WaylandHeader::SIZE + i) % CAPACITY];
+            if payload_len <= MAX_LINEAR_SCRATCH {
+                for (i, dst) in self.linear_scratch[..payload_len].iter_mut().enumerate() {
+                    *dst = self.buf[(r_pos + WaylandHeader::SIZE + i) % CAPACITY];
+                }
+                Ok(Some(WaylandMessage {
+                    header,
+                    payload: &self.linear_scratch[..payload_len],
+                }))
+            } else {
+                self.overflow_scratch.resize(payload_len, 0);
+                for (i, dst) in self.overflow_scratch[..payload_len].iter_mut().enumerate() {
+                    *dst = self.buf[(r_pos + WaylandHeader::SIZE + i) % CAPACITY];
+                }
+                Ok(Some(WaylandMessage {
+                    header,
+                    payload: &self.overflow_scratch[..payload_len],
+                }))
             }
-            Some(WaylandMessage {
-                header,
-                payload: &self.linear_scratch[..payload_len],
-            })
         }
+    }
+
+    /// Inspects unconsumed buffer; returns next complete message if fully received.
+    /// Prefer `try_next_message()` on untrusted streams so oversized/invalid headers are reported.
+    pub fn next_message(&mut self) -> Option<WaylandMessage<'_>> {
+        self.try_next_message().ok().flatten()
     }
 
     /// Drains available buffered bytes as a contiguous raw slice.
@@ -626,25 +673,89 @@ mod tests {
 
     #[test]
     fn test_ancillary_fd_buffer_push_and_overflow() {
+        let mut pipes = [[0i32; 2]; 4];
+        for p in &mut pipes {
+            assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        }
         let mut buf = AncillaryFdBuffer::<4>::new();
         assert!(buf.is_empty());
         assert_eq!(buf.len(), 0);
 
-        buf.push(10).unwrap();
-        buf.push(11).unwrap();
+        buf.push(pipes[0][0]).unwrap();
+        buf.push(pipes[1][0]).unwrap();
         assert_eq!(buf.len(), 2);
-        assert_eq!(buf.as_slice(), &[10, 11]);
+        assert_eq!(buf.as_slice(), &[pipes[0][0], pipes[1][0]]);
 
-        buf.extend_from_slice(&[12, 13]).unwrap();
+        buf.extend_from_slice(&[pipes[2][0], pipes[3][0]]).unwrap();
         assert_eq!(buf.len(), 4);
-        assert_eq!(buf.as_slice(), &[10, 11, 12, 13]);
 
         // Push past capacity must fail gracefully
-        assert!(buf.push(14).is_err());
+        assert!(buf.push(-1).is_err());
 
+        // clear() must actually close all queued FDs
         buf.clear();
         assert!(buf.is_empty());
         assert_eq!(buf.len(), 0);
+        for p in &pipes {
+            assert_eq!(unsafe { libc::close(p[0]) }, -1);
+            assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::EBADF);
+            unsafe { libc::close(p[1]) };
+        }
+    }
+
+    #[test]
+    fn test_wire_stream_buffer_wrapped_large_frame_and_oversized_err() {
+        let mut stream = WireStreamBuffer::<8192>::new();
+        // Push read/write offset near the end of the 8192-byte ring so the 5000-byte frame wraps.
+        let s = stream.writable_slice_mut();
+        s[..7000].fill(0);
+        stream.commit_write(7000);
+        assert_eq!(stream.next_raw_slice().len(), 7000);
+
+        let frame_size = 5000u16;
+        let mut frame = vec![0x5Au8; frame_size as usize];
+        let hdr = WaylandHeader {
+            object_id: 7,
+            opcode: 2,
+            size: frame_size,
+        };
+        let mut hb = [0u8; 8];
+        hdr.serialize(&mut hb);
+        frame[..8].copy_from_slice(&hb);
+
+        let (p1, p2) = stream.writable_slices_mut();
+        let n1 = p1.len().min(frame.len());
+        p1[..n1].copy_from_slice(&frame[..n1]);
+        let n2 = frame.len() - n1;
+        p2[..n2].copy_from_slice(&frame[n1..]);
+        stream.commit_write(frame.len());
+
+        let msg = stream
+            .try_next_message()
+            .expect("wrapped >4096B frame must not error")
+            .expect("wrapped >4096B frame must decode");
+        assert_eq!(msg.header, hdr);
+        assert_eq!(msg.payload.len(), (frame_size as usize) - 8);
+        assert!(msg.payload.iter().all(|&b| b == 0x5A));
+
+        // Message exceeding ring capacity must return Err instead of deadlocking forever
+        let mut small = WireStreamBuffer::<64>::new();
+        let mut big_hdr = [0u8; 8];
+        WaylandHeader {
+            object_id: 1,
+            opcode: 0,
+            size: 128,
+        }
+        .serialize(&mut big_hdr);
+        small.writable_slice_mut()[..8].copy_from_slice(&big_hdr);
+        small.commit_write(8);
+        assert_eq!(
+            small.try_next_message(),
+            Err(StreamDecodeError::FrameTooLarge {
+                size: 128,
+                capacity: 64
+            })
+        );
     }
 
     #[test]
@@ -668,6 +779,8 @@ mod tests {
                 inspect_and_enforce_fd(fd, BufferSealPolicy::AutoApplySeals).unwrap();
             assert_eq!(report_sealed.fd_type, FdType::SharedMemory);
             assert!(report_sealed.is_sealed);
+            let required = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+            assert_eq!(report_sealed.seals & required, required);
 
             // Now reject policy must succeed because seals are active!
             let report_now_ok =
@@ -675,6 +788,19 @@ mod tests {
             assert!(report_now_ok.is_sealed);
 
             unsafe { libc::close(fd) };
+        }
+
+        // Verify AutoApplySeals fails closed when F_SEAL_SEAL prevents adding required seals
+        let sealed_name = CString::new("test_shm_locked").unwrap();
+        let locked_fd =
+            unsafe { libc::memfd_create(sealed_name.as_ptr(), libc::MFD_ALLOW_SEALING) };
+        if locked_fd >= 0 {
+            assert_eq!(
+                unsafe { libc::fcntl(locked_fd, libc::F_ADD_SEALS, libc::F_SEAL_SEAL) },
+                0
+            );
+            assert!(inspect_and_enforce_fd(locked_fd, BufferSealPolicy::AutoApplySeals).is_err());
+            unsafe { libc::close(locked_fd) };
         }
     }
 
@@ -747,5 +873,94 @@ mod tests {
         let (s1, s2) = stream_buf.writable_slices_mut();
         assert_eq!(s1.len(), 24);
         assert_eq!(s2.len(), 0);
+
+        // Drain 30 bytes (r_pos=30, w_pos=40) to test split wrap-around writable_slices_mut
+        let first = stream_buf.next_raw_slice();
+        assert_eq!(first.len(), 40);
+        let mut exact = WireStreamBuffer::<64>::new();
+        exact.commit_write(40);
+        assert_eq!(exact.available(), 40);
+        // Feed an 8-byte header + 24-byte payload = 32B frame, consume it -> r_pos = 32, w_pos = 40
+        let mut hdr = [0u8; 8];
+        WaylandHeader {
+            object_id: 1,
+            opcode: 0,
+            size: 32,
+        }
+        .serialize(&mut hdr);
+        let mut wrapped = WireStreamBuffer::<64>::new();
+        wrapped.writable_slice_mut()[..8].copy_from_slice(&hdr);
+        wrapped.commit_write(40);
+        assert_eq!(wrapped.try_next_message().unwrap().unwrap().header.size, 32);
+        let (w1, w2) = wrapped.writable_slices_mut();
+        assert_eq!(w1.len(), 24);
+        assert_eq!(w2.len(), 32);
+        wrapped.commit_write(30); // wraps write past 64 -> w_pos = 6, r_pos = 32
+        let (w1, w2) = wrapped.writable_slices_mut();
+        assert_eq!(w1.len(), 26);
+        assert_eq!(w2.len(), 0);
+
+        // Exact-capacity frame at offset 0 (r_pos + msg_size == CAPACITY)
+        let mut full = WireStreamBuffer::<64>::new();
+        let mut fhdr = [0u8; 8];
+        WaylandHeader {
+            object_id: 2,
+            opcode: 1,
+            size: 64,
+        }
+        .serialize(&mut fhdr);
+        full.writable_slice_mut()[..8].copy_from_slice(&fhdr);
+        full.commit_write(64);
+        let msg = full.try_next_message().unwrap().unwrap();
+        assert_eq!(msg.header.size, 64);
+        assert_eq!(msg.payload.len(), 56);
+    }
+
+    #[test]
+    fn test_ancillary_fd_buffer_drop_and_extend_overflow() {
+        let mut p = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        let mut b = AncillaryFdBuffer::<2>::new();
+        b.push(p[0]).unwrap();
+        assert!(!b.is_empty());
+        // extend past capacity must fail without altering len
+        assert!(b.extend_from_slice(&[p[1], p[1]]).is_err());
+        assert_eq!(b.len(), 1);
+        drop(b);
+        assert_eq!(unsafe { libc::close(p[0]) }, -1);
+        assert_eq!(nix::errno::Errno::last(), nix::errno::Errno::EBADF);
+        unsafe { libc::close(p[1]) };
+    }
+
+    #[test]
+    fn test_exact_wire_and_registry_boundaries() {
+        let mut hdr_buf = [0u8; 8];
+        WaylandHeader {
+            object_id: 2,
+            opcode: 0,
+            size: 8,
+        }
+        .serialize(&mut hdr_buf);
+        assert!(WaylandHeader::parse(&hdr_buf).is_some());
+        assert!(WaylandHeader::parse(&hdr_buf[..7]).is_none());
+
+        // Exact-fit string: len=4 ("abc\0") -> 4-byte length + 4-byte string = 8 bytes
+        let mut sbuf = [0u8; 8];
+        sbuf[..4].copy_from_slice(&4u32.to_le_bytes());
+        sbuf[4..8].copy_from_slice(b"abc\0");
+        assert_eq!(parse_wayland_string(&sbuf, 0), Some(("abc", 8)));
+        assert_eq!(parse_wayland_string(&sbuf[..7], 0), None);
+        assert_eq!(parse_wayland_string(&sbuf[..3], 0), None);
+
+        // Exact-fit RegistryGlobal serialize & parse
+        let mut out = [0u8; 24];
+        let n = RegistryGlobal::serialize_message(2, 9, "abc", 3, &mut out).unwrap();
+        assert_eq!(n, 24);
+        assert!(RegistryGlobal::serialize_message(2, 9, "abc", 3, &mut out[..23]).is_err());
+        let parsed = RegistryGlobal::parse(&out[8..n]).unwrap();
+        assert_eq!(parsed.name, 9);
+        assert_eq!(parsed.interface, "abc");
+        assert_eq!(parsed.version, 3);
+        assert!(RegistryGlobal::parse(&out[8..n - 1]).is_none());
     }
 }

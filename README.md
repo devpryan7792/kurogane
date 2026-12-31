@@ -2,8 +2,8 @@
 
 # Kurogane (黒鉄)
 
-**A static Rust micro-supervisor and immutable appliance engine for Linux.**<br>
-Compiles desktop and kiosk workloads into read-only EROFS appliances with sub-2s cold boot, zero-allocation pre-exec sandboxing, and decoupled Wayland mediation.
+**A Rust micro-supervisor and immutable appliance engine for Linux (Alpha).**<br>
+Compiles desktop and kiosk workloads into read-only EROFS appliances with pre-exec Landlock/Seccomp sandboxing and opt-in decoupled Wayland mediation.
 
 [![CI](https://github.com/devpryan7792/kurogane/actions/workflows/ci.yml/badge.svg)](https://github.com/devpryan7792/kurogane/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -29,10 +29,10 @@ General-purpose Linux distributions carry open-ended mutable state: systemd serv
 Kurogane replaces this stack for dedicated appliances (developer workstations, kiosks, air-gapped terminals, and embedded silicon):
 
 * **Immutable Root Filesystem**: Target environments compile into compressed, read-only EROFS blocks (`mkfs.erofs -z lz4hc,12`).
-* **Static Rust PID 1 (`kurogane-init`)**: A stripped 503 KB micro-supervisor running a single-threaded `epoll(7)` event core dedicated to `signalfd(2)` signal routing and non-blocking `waitpid` orphan reaping.
-* **Decoupled Wayland Mediation (Opt-In)**: When configured with `compositor: "proxy"`, the graphics proxy runs in an unprivileged child process (UID 1000) under cgroups v2, isolating display and IPC crashes from the kernel supervisor.
-* **Pre-Exec Sandboxing**: Landlock LSM (filesystem ABI v1–v5; network rules disabled until per-port policies are added) and Seccomp-BPF (`BANNED_SYSCALLS` denylist, `SECCOMP_RET_KILL_PROCESS` on blocked syscalls) are applied via raw direct syscalls inside `pre_exec` before dropping privileges.
-* **Transactional Persistence**: User state mounts on ext4 with `data=journal`, verified by automated pre-mount `fsck` replay that refuses to mount on unrecoverable block corruptions.
+* **Rust PID 1 (`kurogane-init`)**: A stripped **551,616-byte (`538.7 KiB`)** micro-supervisor running a single-threaded `epoll(7)` event core with `signalfd(2)` signal routing and non-blocking `waitpid` orphan reaping. On standard GNU hosts it is **dynamically linked against `glibc`** (`/lib64/ld-linux-x86-64.so.2`, `libc.so.6`, `libgcc_s.so.1`); static/Alpine builds require installing the `x86_64-unknown-linux-musl` target.
+* **Decoupled Wayland Mediation (Opt-In)**: When configured with `compositor: "proxy"`, `kurogane-init` launches the backend compositor (`display.proxy_backend`, default `cage`) in `/run/kurogane-comp` and runs the sandboxed proxy child (UID 1000, `kurogane`) on `/run/user/1000/wayland-0`.
+* **Pre-Exec Sandboxing**: Landlock LSM (filesystem ABI v1–v5; network rules disabled until per-port policies are added) and Seccomp-BPF (`BANNED_SYSCALLS` denylist plus `clone3` -> `ENOSYS`, `clone(CLONE_NEWUSER)` and `ioctl(TIOCSTI)` blocked) are applied via raw direct syscalls inside `pre_exec` before dropping privileges.
+* **Transactional Persistence**: User state mounts on ext4 with `data=journal`, verified by pre-mount `fsck.ext4` bitmask gating. Note: `storage.mode: host-access` and `runtime.engine: alpine` are currently unimplemented in the local builder/runner and fail loudly. `kurogane test-golden` and `kurogane stress` emit `kurogane.test=golden` / `kurogane.test=stress` (`kurogane.stress_duration=`), which require guest-side test hooks (only `kurogane.test=verify_app` is wired in `kurogane-init`/`stages/workstation-session`).
 
 ---
 
@@ -143,30 +143,37 @@ Appliances are defined declaratively in YAML. Each recipe specifies the base eng
 
 ```yaml
 appliance:
-  name: terminal-foot
-  version: "3.0.0"
-  description: "GPU-accelerated Wayland terminal station"
+  name: foot
+  version: "1.0.0"
+  description: "Minimalist Wayland Terminal Station"
+  author: "Kurogane Project"
 
-system:
-  engine: arch            # arch or alpine
-  compositor: cage        # cage, labwc, dwl, or sway
-  kernel_cmdline: "quiet loglevel=3"
+runtime:
+  engine: arch            # arch supported locally; alpine/musl planned
+  packages:
+    - foot
+    - cage
+    - seatd
+  environment:
+    XDG_CURRENT_DESKTOP: Wayland
 
 display:
-  backend: wayland
-  renderer: auto          # auto, gles2, or pixman
+  compositor: cage        # cage, labwc, dwl, sway, proxy, or none
+  mode: desktop
+  entrypoint: /usr/bin/foot
+  args: []
 
 storage:
-  persistent_paths:
-    - /home/kurogane/.config
-    - /home/kurogane/src
+  mode: persistent        # ephemeral or persistent (host-access not yet wired)
   quota: "512M"
+  mount_point: /data
 
-packages:
-  - foot
-  - ttf-jetbrains-mono
-  - git
-  - zsh
+hardware:
+  network: true
+  audio: false
+  acceleration: auto
+  memory: "1024M"
+  cores: 2
 ```
 
 ### Pre-Configured Appliances
@@ -174,10 +181,10 @@ packages:
 | Recipe | Base | Compositor | Idle RAM | Cartridge Size | Description |
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | [`recipes/terminal-foot.yaml`](recipes/terminal-foot.yaml) | Arch | `cage` | 85 MiB | 519.2 MB | Minimal fullscreen GPU terminal kiosk |
-| `editor-mousepad` (Alpine capture; recipe not in repo) | Alpine | `cage` | **57.6 MiB** | **44.8 MB** | Ultra-lightweight GUI editor on `musl` |
-| [`recipes/browser-chromium.yaml`](recipes/browser-chromium.yaml) | Arch | `cage` | 552 MiB | 741 MB | Ephemeral Chromium kiosk on Wayland Ozone |
+| [`recipes/editor-mousepad.yaml`](recipes/editor-mousepad.yaml) | Arch | `cage` | 262 MiB *(Arch)* | 1.14 GB *(Arch)* | GUI text editor (`44.8 MB` / `57.6 MiB` cited in `BENCHMARKS.md` is a prior Alpine/`musl` capture) |
+| [`recipes/browser-chromium.yaml`](recipes/browser-chromium.yaml) | Arch | `cage` | 552 MiB | 741 MB | Chromium kiosk on Wayland Ozone |
 | [`recipes/media-vlc.yaml`](recipes/media-vlc.yaml) | Arch | `cage` | 340 MiB | 716.3 MB | VLC media appliance with direct ALSA `dmix` |
-| [`recipes/experimental/workstation-dev.yaml`](recipes/experimental/workstation-dev.yaml) | Arch | `dwl` | 264 MiB | 656.8 MB | Dual-tag tiling station (Foot + Dillo) |
+| [`recipes/experimental/workstation-dev.yaml`](recipes/experimental/workstation-dev.yaml) | Arch | `labwc` | — | — | Stacking desktop workstation (Foot + Dillo on `labwc`; `dwl` `264 MiB` row in `BENCHMARKS.md` was an earlier capture) |
 | [`recipes/experimental/workstation-i3.yaml`](recipes/experimental/workstation-i3.yaml) | Arch | `sway` | 324 MiB | 672.0 MB | i3-compatible tiling development workstation |
 
 ### Community Recipe Catalog
@@ -229,11 +236,12 @@ Kurogane enforces zero-theater test coverage across 13 automated stages:
 Verified local checks (read-only/offline):
   cargo fmt --check                                       -> [PASS]
   cargo clippy --all-targets -- -D warnings               -> [PASS] (0 errors, 0 warnings)
-  cargo test                                              -> [PASS] (91/91 passed)
-  PYTHONPATH=src pytest tests/unit                        -> [PASS] (36/36 passed)
+  cargo test                                              -> [PASS] (112/112 passed)
+  pytest tests/verification/                              -> [PASS] (21 passed, 3 skipped, 0 failed)
+  PYTHONPATH=src pytest tests/unit                        -> [PASS] (102/102 passed; 82 passed, 20 skipped without PyYAML)
 
-Full 13-stage host suite (requires built release binary, KVM, and Linux LSM/ext4 tooling):
-  ./tests/verification/run_all_verification.sh
+Note: `unshare(CLONE_NEWUSER)` user-namespace tests, kernel `dm-log-writes`, and QEMU boot tests
+require host capabilities not enabled in standard unprivileged sandboxes.
 ```
 
 ---
@@ -247,8 +255,8 @@ Kurogane uses a standards-compliant GPT partition scheme on USB or disk:
 │ Partition │ Filesystem    │ PARTLABEL         │ Purpose                         │
 ├───────────┼───────────────┼───────────────────┼─────────────────────────────────┤
 │ Part 1    │ FAT32 (128 MB)│ CARTBOOT          │ ESP, shared kernel & initramfs  │
-│ Part 2    │ EROFS (varies)│ cartilage_foot    │ Immutable terminal rootfs       │
-│ Part 3    │ EROFS (varies)│ cartilage_chromium│ Immutable web kiosk rootfs      │
+│ Part 2    │ EROFS (varies)│ CART1             │ Immutable terminal rootfs       │
+│ Part 3    │ EROFS (varies)│ CART2             │ Immutable web kiosk rootfs      │
 │ Part N    │ ext4 (rest)   │ CARTDATA          │ Persistent /data (data=journal) │
 └───────────┴───────────────┴───────────────────┴─────────────────────────────────┘
 ```

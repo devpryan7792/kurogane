@@ -1,32 +1,32 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu xmlns="http://openbox.org/">
-  <menu id="root-menu" label="Cartilage OS">
+  <menu id="root-menu" label="Kurogane OS">
     <separator label="Applications" />
     <item label="Terminal (Foot)">
       <action name="Execute" command="foot /bin/bash" />
     </item>
     <item label="Web Browser">
-      <action name="Execute" command="/usr/bin/cartilage-browser" />
+      <action name="Execute" command="/usr/bin/kurogane-browser" />
     </item>
     <item label="Media Player">
-      <action name="Execute" command="/usr/bin/cartilage-media" />
+      <action name="Execute" command="/usr/bin/kurogane-media" />
     </item>
     <separator label="System" />
     <item label="Task Monitor (top)">
       <action name="Execute" command="foot top" />
     </item>
     <item label="Machine Stress Test">
-      <action name="Execute" command="foot /usr/bin/cartilage-stress" />
+      <action name="Execute" command="foot /usr/bin/kurogane-stress" />
     </item>
     <item label="Quick Menu Dialog">
-      <action name="Execute" command="foot --title='Cartilage Menu' --app-id='cartilage-menu' /usr/bin/cartilage-menu" />
+      <action name="Execute" command="foot --title='Kurogane Menu' --app-id='kurogane-menu' /usr/bin/kurogane-menu" />
     </item>
     <separator label="Session" />
     <item label="Restart Compositor">
       <action name="Reconfigure" />
     </item>
-    <item label="Power Off Appliance">
-      <action name="Execute" command="poweroff" />
+    <item label="Exit Session (Shutdown)">
+      <action name="Exit" />
     </item>
   </menu>
 </openbox_menu>

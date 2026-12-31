@@ -8,14 +8,35 @@ use crate::KuroganeError;
 /// High-level event produced by Unix signals delivered to PID 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalEvent {
-    /// A supervised child process exited or was terminated.
+    /// A supervised child process exited voluntarily (`CLD_EXITED`, status code).
     ChildExit(Pid, i32),
+    /// A supervised child process was killed by a signal (`CLD_KILLED` / `CLD_DUMPED`, signal number).
+    ChildKilled(Pid, i32),
     /// Host requested system poweroff (SIGPWR or SIGINT).
     PowerOff,
     /// Host requested system reboot (SIGTERM).
     Reboot,
     /// Unhandled or ignored signal.
     Ignored(i32),
+}
+
+/// ASYNC-SIGNAL-SAFE: Unblocks `{SIGCHLD, SIGTERM, SIGINT, SIGPWR}` before `execve`
+/// so supervised children do not inherit PID 1's blocked signalfd mask.
+///
+/// # Safety
+/// Uses only POSIX async-signal-safe `sigemptyset`, `sigaddset`, and `sigprocmask`.
+pub unsafe fn unblock_signals_async_safe() -> libc::c_int {
+    let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    if libc::sigemptyset(set.as_mut_ptr()) != 0 {
+        return -1;
+    }
+    let set_ptr = set.as_mut_ptr();
+    for sig in [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGPWR] {
+        if libc::sigaddset(set_ptr, sig) != 0 {
+            return -1;
+        }
+    }
+    libc::sigprocmask(libc::SIG_UNBLOCK, set_ptr, std::ptr::null_mut())
 }
 
 /// Wrapper around Linux signalfd(2) providing a non-blocking signal stream for PID 1.
@@ -52,8 +73,15 @@ impl SignalManager {
                 let event = match Signal::try_from(signo) {
                     Ok(Signal::SIGCHLD) => {
                         let pid = Pid::from_raw(siginfo.ssi_pid as i32);
+                        let code = siginfo.ssi_code;
                         let status = siginfo.ssi_status;
-                        SignalEvent::ChildExit(pid, status)
+                        if code == libc::CLD_EXITED {
+                            SignalEvent::ChildExit(pid, status)
+                        } else if code == libc::CLD_KILLED || code == libc::CLD_DUMPED {
+                            SignalEvent::ChildKilled(pid, status)
+                        } else {
+                            SignalEvent::Ignored(signo)
+                        }
                     }
                     Ok(Signal::SIGTERM) => SignalEvent::Reboot,
                     Ok(Signal::SIGINT) | Ok(Signal::SIGPWR) => SignalEvent::PowerOff,
@@ -82,6 +110,8 @@ impl SignalManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
 
     #[test]
     fn test_signal_manager_creation_and_polling() {
@@ -90,5 +120,36 @@ mod tests {
         let signal = manager.read_signal().expect("read non-blocking signal");
         assert_eq!(signal, None);
         assert!(manager.as_raw_fd() >= 0);
+    }
+
+    #[test]
+    fn test_unblock_signals_in_pre_exec_clears_inherited_mask() {
+        let _manager = SignalManager::new().expect("create SignalManager");
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "grep '^SigBlk:' /proc/self/status"]);
+        unsafe {
+            cmd.pre_exec(|| {
+                if unblock_signals_async_safe() != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("spawn sh");
+        assert!(out.status.success());
+        let line = String::from_utf8_lossy(&out.stdout);
+        let hex_str = line.split_whitespace().nth(1).expect("SigBlk hex field");
+        let mask = u64::from_str_radix(hex_str, 16).expect("parse SigBlk hex");
+        for sig in [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGPWR] {
+            let bit = 1u64 << (sig - 1);
+            assert_eq!(
+                mask & bit,
+                0,
+                "Signal {} remained blocked in child SigBlk={:#x}",
+                sig,
+                mask
+            );
+        }
     }
 }

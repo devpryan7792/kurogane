@@ -82,20 +82,27 @@ impl DrmManager {
         connectors
     }
 
-    /// Checks `/proc/cmdline` for explicit software rendering overrides.
-    pub fn check_cmdline_force_software() -> bool {
-        if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
-            for token in cmdline.split_whitespace() {
-                if token == "cartilage_software_render=1"
-                    || token == "kurogane_render=pixman"
-                    || token == "force_software_render"
-                    || token == "WLR_RENDERER=pixman"
-                {
-                    return true;
-                }
+    /// Pure helper checking whether a kernel cmdline string forces Pixman CPU rendering.
+    pub fn cmdline_requests_software_render(cmdline: &str) -> bool {
+        for token in cmdline.split_whitespace() {
+            if token == "kurogane.software_render=1"
+                || token == "kurogane.render=pixman"
+                || token == "cartilage_software_render=1"
+                || token == "kurogane_render=pixman"
+                || token == "force_software_render"
+                || token == "WLR_RENDERER=pixman"
+            {
+                return true;
             }
         }
         false
+    }
+
+    /// Checks `/proc/cmdline` for explicit software rendering overrides.
+    pub fn check_cmdline_force_software() -> bool {
+        fs::read_to_string("/proc/cmdline")
+            .map(|c| Self::cmdline_requests_software_render(&c))
+            .unwrap_or(false)
     }
 
     /// Identifies GPU vendor from `/sys/class/drm/cardX/device/vendor`.
@@ -118,7 +125,70 @@ impl DrmManager {
         GpuVendor::Unknown("undetected".to_string())
     }
 
+    /// Checks whether a DRM device node exposes initialized KMS modesetting resources.
+    #[cfg(target_os = "linux")]
+    fn check_drm_modeset(file: &fs::File) -> Result<u32, i32> {
+        use std::os::unix::io::AsRawFd;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct DrmModeCardRes {
+            fb_id_ptr: u64,
+            crtc_id_ptr: u64,
+            connector_id_ptr: u64,
+            encoder_id_ptr: u64,
+            count_fbs: u32,
+            count_crtcs: u32,
+            count_connectors: u32,
+            count_encoders: u32,
+            min_width: u32,
+            max_width: u32,
+            min_height: u32,
+            max_height: u32,
+        }
+
+        #[cfg(target_env = "musl")]
+        const DRM_IOCTL_MODE_GETRESOURCES: libc::c_int = 0xC040_64A0u32 as libc::c_int;
+        #[cfg(not(target_env = "musl"))]
+        const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = 0xC040_64A0;
+
+        let mut res = DrmModeCardRes::default();
+        let rc = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                DRM_IOCTL_MODE_GETRESOURCES,
+                &mut res as *mut DrmModeCardRes,
+            )
+        };
+        if rc < 0 {
+            Err(nix::errno::Errno::last_raw())
+        } else {
+            Ok(res.count_connectors)
+        }
+    }
+
+    /// Discovers all `/dev/dri/card*` paths sorted numerically (`card0`, `card1`, ...).
+    pub fn discover_drm_cards() -> Vec<PathBuf> {
+        let mut cards = Vec::new();
+        if let Ok(entries) = fs::read_dir("/dev/dri") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if let Some(suffix) = s.strip_prefix("card") {
+                    if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                        if let Ok(idx) = suffix.parse::<u32>() {
+                            cards.push((idx, entry.path()));
+                        }
+                    }
+                }
+            }
+        }
+        cards.sort_by_key(|(idx, _)| *idx);
+        cards.into_iter().map(|(_, p)| p).collect()
+    }
+
     /// Scans available DRM cards and interrogates modesetting availability.
+    /// Distinguishes `EACCES`/`EPERM` (non-root probe) from missing GPUs or modeset/firmware failures.
     pub fn interrogate_drm() -> RendererChoice {
         // 1. Check for explicit software rendering request
         if Self::check_cmdline_force_software() {
@@ -126,34 +196,83 @@ impl DrmManager {
             return RendererChoice::PixmanCpuFallback;
         }
 
-        // 2. Scan primary and secondary DRM cards
-        let candidates = ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card2"];
+        // 2. Discover all /dev/dri/card* nodes dynamically
+        let cards = Self::discover_drm_cards();
+        let mut saw_eacces = false;
 
-        for path_str in candidates {
-            let card_path = Path::new(path_str);
-            if card_path.exists() {
-                // Verify card can be opened for read/write modesetting
-                if let Ok(_file) = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(card_path)
-                {
-                    if let Some(card_name) = card_path.file_name().and_then(|n| n.to_str()) {
-                        let vendor = Self::identify_vendor(card_name);
+        for card_path in &cards {
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(card_path)
+            {
+                Ok(file) => {
+                    let card_name = card_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("card?");
+                    let vendor = Self::identify_vendor(card_name);
+
+                    #[cfg(target_os = "linux")]
+                    match Self::check_drm_modeset(&file) {
+                        Ok(connectors) if connectors > 0 => {
+                            println!(
+                                "\x1b[1;32m[hardware]\x1b[0m Hardware DRM modeset verified: {:?} ({:?}, {} connector(s))",
+                                card_path, vendor, connectors
+                            );
+                            return RendererChoice::HardwareGpu(card_path.clone());
+                        }
+                        Ok(_) => {
+                            println!(
+                                "\x1b[1;33m[hardware] [WARN]\x1b[0m DRM node {:?} ({:?}) reports 0 KMS connectors; skipping.",
+                                card_path, vendor
+                            );
+                            continue;
+                        }
+                        Err(errno) => {
+                            println!(
+                                "\x1b[1;33m[hardware] [WARN]\x1b[0m DRM_IOCTL_MODE_GETRESOURCES failed on {:?} ({:?}, errno={}); possible firmware/KMS failure.",
+                                card_path, vendor, errno
+                            );
+                            continue;
+                        }
+                    }
+
+                    #[cfg(not(target_os = "linux"))]
+                    {
                         println!(
                             "\x1b[1;32m[hardware]\x1b[0m Hardware DRM detected: {:?} ({:?})",
                             card_path, vendor
                         );
+                        return RendererChoice::HardwareGpu(card_path.clone());
                     }
-                    return RendererChoice::HardwareGpu(card_path.to_path_buf());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    saw_eacces = true;
+                    println!(
+                        "\x1b[1;33m[hardware] [WARN]\x1b[0m Permission denied opening {:?} (EACCES); modeset ioctl unverified.",
+                        card_path
+                    );
+                }
+                Err(e) => {
+                    println!(
+                        "\x1b[1;33m[hardware] [WARN]\x1b[0m Failed opening {:?}: {}",
+                        card_path, e
+                    );
                 }
             }
         }
 
         // 3. Fallback to CPU Software Rendering (Pixman)
-        println!(
-            "\x1b[1;33m[hardware] [WARN]\x1b[0m No usable hardware DRM nodes found. Engaging automatic Pixman CPU software fallback."
-        );
+        if saw_eacces {
+            println!(
+                "\x1b[1;33m[hardware] [WARN]\x1b[0m GPU node(s) present but inaccessible without DRM privileges (EACCES). Returning Pixman CPU fallback."
+            );
+        } else {
+            println!(
+                "\x1b[1;33m[hardware] [WARN]\x1b[0m No usable hardware DRM nodes with KMS modeset found. Engaging automatic Pixman CPU software fallback."
+            );
+        }
         RendererChoice::PixmanCpuFallback
     }
 
@@ -185,25 +304,55 @@ impl DrmManager {
         }
     }
 
-    /// Initializes `seatd` daemon and input arbitration.
-    pub fn init_seat() -> Result<(), KuroganeError> {
+    /// Initializes `seatd` daemon (user/group `kurogane`) and returns its tracked PID if spawned.
+    /// Must be called after `SignalManager::new()` in PID 1 so child signals are unblocked and tracked.
+    pub fn init_seat_tracked() -> Result<Option<nix::unistd::Pid>, KuroganeError> {
+        use std::os::unix::process::CommandExt;
+
         let seat_sock = Path::new("/run/seatd.sock");
+        let mut spawned_pid = None;
         if !seat_sock.exists() && unsafe { libc::geteuid() == 0 } {
-            let _ = Command::new("seatd")
-                .arg("-u")
-                .arg("kurogane")
-                .arg("-g")
-                .arg("kurogane")
-                .spawn();
+            let mut cmd = Command::new("seatd");
+            cmd.arg("-u").arg("kurogane").arg("-g").arg("kurogane");
+            unsafe {
+                cmd.pre_exec(|| {
+                    if crate::signals::unblock_signals_async_safe() != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|_| KuroganeError::HardwareError("Failed to spawn seatd daemon"))?;
+            let pid = nix::unistd::Pid::from_raw(child.id() as i32);
 
             let start = std::time::Instant::now();
-            while !seat_sock.exists() && start.elapsed() < std::time::Duration::from_millis(200) {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            while !seat_sock.exists() && start.elapsed() < std::time::Duration::from_millis(500) {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return Err(KuroganeError::HardwareError(
+                        "seatd exited prematurely before creating /run/seatd.sock",
+                    ));
+                }
+                crate::timer::MonotonicTimer::sleep(std::time::Duration::from_millis(10));
             }
+            if !seat_sock.exists() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(KuroganeError::HardwareError(
+                    "Timed out waiting for /run/seatd.sock from seatd",
+                ));
+            }
+            spawned_pid = Some(pid);
         }
         std::env::set_var("SEATD_VTBOUND", "0");
         std::env::set_var("LIBSEAT_BACKEND", "seatd");
-        Ok(())
+        Ok(spawned_pid)
+    }
+
+    /// Initializes `seatd` daemon and input arbitration.
+    pub fn init_seat() -> Result<(), KuroganeError> {
+        Self::init_seat_tracked().map(|_| ())
     }
 
     /// Native sysfs uevent coldplug trigger: walks /sys/bus and /sys/class triggering
@@ -302,6 +451,26 @@ impl AlsaManager {
             }
         }
         cards
+    }
+
+    /// Selects the preferred ALSA playback card number from `/proc/asound/cards`,
+    /// preferring non-HDMI/DisplayPort analog devices when present.
+    pub fn select_default_card() -> String {
+        let cards = Self::scan_soundcards();
+        if let Some(analog) = cards.iter().find(|c| {
+            let id_l = c.id.to_lowercase();
+            let name_l = c.name.to_lowercase();
+            !id_l.contains("hdmi")
+                && !id_l.contains("displayport")
+                && !name_l.contains("hdmi")
+                && !name_l.contains("displayport")
+        }) {
+            return analog.card_num.to_string();
+        }
+        cards
+            .first()
+            .map(|c| c.card_num.to_string())
+            .unwrap_or_else(|| "0".to_string())
     }
 
     /// Synthesizes a universal lock-free ALSA dmix configuration.
@@ -410,5 +579,24 @@ mod tests {
         assert!(conf.contains("hw:0,0"));
         assert!(conf.contains("rate 48000"));
         assert!(conf.contains("period_size 1024"));
+    }
+
+    #[test]
+    fn test_cmdline_software_render_flags() {
+        assert!(DrmManager::cmdline_requests_software_render(
+            "quiet kurogane.software_render=1"
+        ));
+        assert!(DrmManager::cmdline_requests_software_render(
+            "quiet kurogane.render=pixman"
+        ));
+        assert!(DrmManager::cmdline_requests_software_render(
+            "cartilage_software_render=1"
+        ));
+        assert!(DrmManager::cmdline_requests_software_render(
+            "kurogane_render=pixman"
+        ));
+        assert!(!DrmManager::cmdline_requests_software_render(
+            "quiet kurogane.storage=ephemeral"
+        ));
     }
 }

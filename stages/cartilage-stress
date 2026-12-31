@@ -1,17 +1,21 @@
 #!/bin/bash
-# Cartilage OS — Machine & Kernel Stress Test Engine
-# Torture tests multi-threaded CPU, RAM/ZRAM paging, EROFS/OverlayFS I/O, and ALSA audio.
+# Kurogane OS — Appliance Stress Test Script
+# Exercises CPU hashing, /dev/shm memory integrity, /tmp (tmpfs) file I/O, and ALSA playback.
 
 DURATION="${1:-10}"
-[[ "$DURATION" =~ ^[0-9]+$ ]] || DURATION=10
+[[ "$DURATION" =~ ^[0-9]+$ ]] && [ "$DURATION" -gt 0 ] || DURATION=10
+
+WORK_DIR=$(mktemp -d -t kurogane_stress_XXXXXX)
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 echo "============================================================"
-echo "  CARTILAGE OS — APPLIANCE TORTURE STRESS BENCHMARK"
+echo "  KUROGANE OS — APPLIANCE STRESS BENCHMARK"
 echo "  Duration: ${DURATION}s | Cores: $(nproc) | RAM: $(free -h | awk '/^Mem:/ {print $2}')"
 echo "============================================================"
 
 PASS=0
 FAIL=0
+SKIP=0
 
 # 1. CPU Multi-Threaded Hash Torture
 echo -n "[STRESS 1/4] CPU Multi-Core SHA-512 Torture... "
@@ -20,88 +24,107 @@ CPU_PIDS=()
 for ((i=0; i<CPU_WORKERS; i++)); do
     (
         END=$((SECONDS + DURATION))
-        while [ $SECONDS -lt $END ]; do
-            head -c 1M /dev/urandom 2>/dev/null | sha512sum >/dev/null 2>&1
+        while [ "$SECONDS" -lt "$END" ]; do
+            head -c 1M /dev/urandom 2>/dev/null | sha512sum >/dev/null 2>&1 || exit 1
         done
     ) &
     CPU_PIDS+=($!)
 done
 
-# Wait for CPU workers
+CPU_OK=1
 for pid in "${CPU_PIDS[@]}"; do
-    wait "$pid" 2>/dev/null || true
-done
-echo "[PASS] Completed across ${CPU_WORKERS} cores without lockup."
-PASS=$((PASS + 1))
-
-# 2. Memory & ZRAM Allocation and Bit-Integrity Torture
-echo -n "[STRESS 2/4] RAM & ZRAM Allocation & Integrity... "
-(
-    SHM_DIR="/dev/shm/stress_mem_$$"
-    mkdir -p "$SHM_DIR"
-    # Allocate 128MB of pseudo-random data directly in RAM /dev/shm (or 32MB if constrained)
-    dd if=/dev/urandom of="$SHM_DIR/chunk.bin" bs=1M count=128 status=none 2>/dev/null || dd if=/dev/urandom of="$SHM_DIR/chunk.bin" bs=1M count=32 status=none 2>/dev/null
-    H1=$(sha256sum "$SHM_DIR/chunk.bin" 2>/dev/null | awk '{print $1}')
-    H2=$(sha256sum "$SHM_DIR/chunk.bin" 2>/dev/null | awk '{print $1}')
-    rm -rf "$SHM_DIR"
-    if [ "$H1" = "$H2" ] && [ -n "$H1" ]; then
-        echo "OK"
-    else
-        echo "FAIL: hash mismatch"
+    if ! wait "$pid"; then
+        CPU_OK=0
     fi
-) >/tmp/mem_test.out 2>&1
-
-if grep -q "OK" /tmp/mem_test.out 2>/dev/null; then
-    echo "[PASS] Verified 128MB RAM/ZRAM bit-integrity under pressure."
+done
+if [ "$CPU_OK" -eq 1 ]; then
+    echo "[PASS] Completed across ${CPU_WORKERS} core(s)."
     PASS=$((PASS + 1))
 else
-    echo "[FAIL] Memory stress error: $(cat /tmp/mem_test.out 2>/dev/null)"
+    echo "[FAIL] One or more CPU worker processes failed."
     FAIL=$((FAIL + 1))
 fi
-rm -f /tmp/mem_test.out
 
-# 3. Parallel I/O & Filesystem Stress
-echo -n "[STRESS 3/4] Parallel OverlayFS & Storage I/O... "
-IO_DIR="/tmp/stress_io_$$"
+# 2. Memory Allocation and Bit-Integrity Check
+echo -n "[STRESS 2/4] /dev/shm Memory Allocation & Integrity... "
+MEM_OUT="${WORK_DIR}/mem_test.out"
+(
+    set -e
+    SHM_DIR=$(mktemp -d /dev/shm/kurogane_mem_XXXXXX)
+    trap 'rm -rf "$SHM_DIR"' EXIT
+    CHUNK_MB=128
+    if ! dd if=/dev/urandom of="$SHM_DIR/chunk.bin" bs=1M count="$CHUNK_MB" status=none 2>/dev/null; then
+        CHUNK_MB=32
+        dd if=/dev/urandom of="$SHM_DIR/chunk.bin" bs=1M count="$CHUNK_MB" status=none
+    fi
+    H1=$(sha256sum "$SHM_DIR/chunk.bin" | awk '{print $1}')
+    H2=$(sha256sum "$SHM_DIR/chunk.bin" | awk '{print $1}')
+    if [ "$H1" = "$H2" ] && [ -n "$H1" ]; then
+        echo "OK:${CHUNK_MB}MB"
+    else
+        echo "FAIL: hash mismatch"
+        exit 1
+    fi
+) >"$MEM_OUT" 2>&1
+
+if grep -q '^OK:' "$MEM_OUT"; then
+    SIZE_LABEL=$(cut -d: -f2 "$MEM_OUT")
+    echo "[PASS] Verified ${SIZE_LABEL} /dev/shm bit-integrity."
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] Memory stress error: $(cat "$MEM_OUT")"
+    FAIL=$((FAIL + 1))
+fi
+
+# 3. Scratch Filesystem (/tmp tmpfs) I/O Check
+echo -n "[STRESS 3/4] Scratch /tmp Filesystem I/O... "
+IO_DIR="${WORK_DIR}/io"
+IO_OUT="${WORK_DIR}/io_test.out"
 mkdir -p "$IO_DIR"
 (
     set -e
     COUNT=64
     for ((i=0; i<COUNT; i++)); do
-        dd if=/dev/zero of="$IO_DIR/file_${i}.bin" bs=64k count=1 status=none 2>/dev/null
+        dd if=/dev/zero of="$IO_DIR/file_${i}.bin" bs=64k count=1 status=none
     done
     for ((i=0; i<COUNT; i++)); do
-        head -c 64k "$IO_DIR/file_${i}.bin" >/dev/null 2>&1
+        cmp -s <(head -c 65536 /dev/zero) "$IO_DIR/file_${i}.bin"
         rm -f "$IO_DIR/file_${i}.bin"
     done
-    echo "Created & Verified $COUNT OverlayFS files"
-) >/tmp/io_test.out 2>&1
+    FSTYPE=$(df -T "$IO_DIR" 2>/dev/null | awk 'NR==2 {print $2}')
+    echo "Verified ${COUNT} files on /tmp (${FSTYPE:-unknown})"
+) >"$IO_OUT" 2>&1
 
-if grep -q "Created & Verified" /tmp/io_test.out 2>/dev/null; then
-    IO_MSG=$(cat /tmp/io_test.out)
-    echo "[PASS] $IO_MSG."
+if grep -q '^Verified ' "$IO_OUT"; then
+    echo "[PASS] $(cat "$IO_OUT")."
     PASS=$((PASS + 1))
 else
-    echo "[FAIL] I/O stress error: $(cat /tmp/io_test.out 2>/dev/null)"
+    echo "[FAIL] I/O stress error: $(cat "$IO_OUT")"
     FAIL=$((FAIL + 1))
 fi
-rm -rf "$IO_DIR" /tmp/io_test.out
 
-# 4. Audio Subsystem ALSA Stress
-echo -n "[STRESS 4/4] ALSA Audio Subsystem Stream Stress... "
-if speaker-test -D default -c 2 -l 1 >/dev/null 2>&1; then
-    echo "[PASS] Audio stream completed without xrun or stall."
+# 4. Audio Subsystem ALSA Check
+echo -n "[STRESS 4/4] ALSA Audio Subsystem Stream Check... "
+if ! command -v speaker-test >/dev/null 2>&1; then
+    echo "[SKIP] speaker-test binary not installed."
+    SKIP=$((SKIP + 1))
+elif [ ! -e /dev/snd/controlC0 ] && [ ! -e /dev/snd/pcmC0D0p ]; then
+    echo "[SKIP] No ALSA sound device present."
+    SKIP=$((SKIP + 1))
+elif speaker-test -D default -c 2 -l 1 >/dev/null 2>&1; then
+    echo "[PASS] Audio stream completed without error."
     PASS=$((PASS + 1))
 else
-    echo "[WARN] Audio device not available or busy."
+    echo "[FAIL] ALSA speaker-test failed on present audio device."
+    FAIL=$((FAIL + 1))
 fi
 
 echo "============================================================"
-echo "  STRESS TEST SUMMARY: ${PASS} Passed, ${FAIL} Failed"
-if [ $FAIL -eq 0 ]; then
-    echo "  RESULT: ROCK SOLID — System passed torture testing!"
+echo "  STRESS TEST SUMMARY: ${PASS} Passed, ${SKIP} Skipped, ${FAIL} Failed"
+if [ "$FAIL" -eq 0 ]; then
+    echo "  RESULT: ROCK SOLID — All executed checks passed (${SKIP} skipped)."
 else
     echo "  RESULT: UNSTABLE — Issues detected under load."
 fi
 echo "============================================================"
-exit $FAIL
+exit "$FAIL"

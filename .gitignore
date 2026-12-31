@@ -62,6 +62,7 @@ walkthrough.md
 
 # Archived legacy code and drafts
 archive/
+/junk/
 
 # Rust build artifacts
 target/

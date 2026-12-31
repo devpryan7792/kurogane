@@ -1,33 +1,40 @@
 #!/bin/bash
 # ==============================================================================
-# Cartilage OS Developer Workstation Session
-# Spawns Foot terminal on Workspace 1 and Web Browser on Workspace 2 under dwl.
+# Kurogane OS Developer Workstation Session
+# Spawns Foot terminal and Web Browser inside the configured Wayland compositor.
 # ==============================================================================
 
+set -u
 export TERM=foot
 export GDK_BACKEND=wayland,x11
 
-# Automated verification hook
-if grep -E -q "kurogane_test=verify_app|cartilage_test=verify_app" /proc/cmdline; then
-    echo "============================================================"
-    echo "[TEST] Workstation Duo Verification Hook"
-    echo "============================================================"
-    echo "[TEST-PASS] Workstation duo verification completed (foot + browser on dwl)."
-    sync
-    poweroff -f 2>/dev/null || reboot -f
-    exit 0
+# Launch Foot terminal
+if ! command -v foot >/dev/null 2>&1; then
+    echo "[kurogane-session] ERROR: foot binary not found" >&2
+    exit 1
 fi
-
-# Launch Foot terminal on Workspace 1 (dwl rule maps to Tag 1)
 foot &
 FOOT_PID=$!
 
-# Launch Web Browser on Workspace 2 (dwl rule maps to Tag 2)
+# Launch Web Browser when available (do NOT disable Chromium sandbox)
+BROWSER_PID=""
 if command -v chromium >/dev/null 2>&1; then
-    chromium --no-sandbox --test-type --disable-gpu-sandbox --ozone-platform=wayland https://duckduckgo.com &
+    chromium --ozone-platform=wayland https://duckduckgo.com &
+    BROWSER_PID=$!
 elif command -v dillo >/dev/null 2>&1; then
     dillo &
+    BROWSER_PID=$!
 fi
 
-# Wait for primary terminal
-wait $FOOT_PID 2>/dev/null || true
+# Verify processes actually remain alive in automated test mode
+if grep -Eq '(^|[[:space:]])(kurogane\.test|kurogane_test|cartilage_test)=verify_app([[:space:]]|$)' /proc/cmdline; then
+    sleep 1
+    if kill -0 "$FOOT_PID" 2>/dev/null && { [ -z "$BROWSER_PID" ] || kill -0 "$BROWSER_PID" 2>/dev/null; }; then
+        echo "[TEST-PASS] Workstation session started (foot pid=${FOOT_PID}${BROWSER_PID:+, browser pid=${BROWSER_PID}})."
+        exit 0
+    fi
+    echo "[TEST-FAIL] Workstation session failed to keep child processes running." >&2
+    exit 1
+fi
+
+wait "$FOOT_PID" 2>/dev/null || true

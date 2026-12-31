@@ -13,11 +13,14 @@
       "properties": {
         "name": {
           "type": "string",
+          "minLength": 1,
           "pattern": "^[a-z0-9_-]+$",
           "description": "Unique identifier of the appliance (lowercase alphanumeric, hyphens, underscores)"
         },
         "version": {
           "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
           "description": "Semantic version of the appliance package"
         },
         "description": {
@@ -42,19 +45,27 @@
         },
         "base_image": {
           "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
           "description": "Optional pre-existing cartridge image in build/ to derive from"
         },
         "packages": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
           },
           "description": "System packages to install into the cartridge rootfs"
         },
         "environment": {
           "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
           "additionalProperties": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[^\\u0000\\r\\n]*$"
           },
           "description": "Environment variables exported before application launch"
         }
@@ -67,9 +78,15 @@
       "properties": {
         "compositor": {
           "type": "string",
-          "enum": ["cage", "labwc", "sway", "dwl", "none"],
+          "enum": ["cage", "labwc", "sway", "dwl", "proxy", "none"],
           "default": "cage",
-          "description": "Wayland compositor choice: 'cage' (dedicated 1-app fullscreen kiosk), 'labwc' (stacking/floating window manager with Openbox look-and-feel, real titlebars and [X] close buttons), 'dwl' (ultra-lean C dynamic tiling, tags 1-9), 'sway' (full i3-compatible tiling window manager, workspaces 1-10), or 'none' (headless/tty)"
+          "description": "Wayland compositor choice: 'cage' (dedicated 1-app fullscreen kiosk), 'labwc' (stacking/floating window manager), 'dwl' (ultra-lean C dynamic tiling), 'sway' (i3-compatible tiling window manager), 'proxy' (decoupled Wayland mediation proxy fronting proxy_backend), or 'none' (headless/tty)"
+        },
+        "proxy_backend": {
+          "type": "string",
+          "enum": ["cage", "labwc", "sway", "dwl"],
+          "default": "cage",
+          "description": "Backend Wayland compositor launched behind kurogane-init --proxy when compositor is 'proxy'"
         },
         "mode": {
           "type": "string",
@@ -79,12 +96,15 @@
         },
         "entrypoint": {
           "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\u0000\\r\\n]*\\S[^\\u0000\\r\\n]*$",
           "description": "Executable path or binary name launched by the compositor"
         },
         "args": {
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[^\\u0000]*$"
           },
           "description": "Command line arguments passed directly to the entrypoint binary"
         }
@@ -102,11 +122,12 @@
         },
         "quota": {
           "type": "string",
-          "pattern": "^[0-9]+[KMGkmg]?$",
+          "pattern": "^[1-9][0-9]*[KMGkmg]?$",
           "description": "Maximum size quota for the writable overlay/storage partition"
         },
         "mount_point": {
           "type": "string",
+          "pattern": "^/[^\\u0000\\r\\n]*$",
           "default": "/data",
           "description": "Target mount path inside the cartridge filesystem"
         }
@@ -134,7 +155,7 @@
         },
         "memory": {
           "type": "string",
-          "pattern": "^[0-9]+[MGmg]?$",
+          "pattern": "^[1-9][0-9]*[MGmg]?$",
           "default": "1024M",
           "description": "Allocated RAM for virtual appliance execution"
         },

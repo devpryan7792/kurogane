@@ -1,34 +1,37 @@
 #!/bin/bash
-# Cartilage Anti-Void Guardian Daemon
-# Ensures the user is NEVER stranded on an empty workspace or blank screen.
+# Kurogane OS — Anti-Void Guardian Daemon
+# Ensures the user is not stranded on an empty workspace or blank screen.
 
-export SWAYSOCK="${XDG_RUNTIME_DIR}/sway-ipc.${UID}.sock"
-[[ ! -e "$SWAYSOCK" ]] && SWAYSOCK=$(ls -t /run/user/1000/sway-ipc.*.sock 2>/dev/null | head -1)
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export SWAYSOCK="${SWAYSOCK:-${RUNTIME_DIR}/sway-ipc.$(id -u).sock}"
 
-# Wait for Sway socket to become available
-for i in {1..30}; do
+for _ in $(seq 1 30); do
     [[ -S "$SWAYSOCK" ]] && break
     sleep 0.2
-    SWAYSOCK=$(ls -t /run/user/1000/sway-ipc.*.sock 2>/dev/null | head -1)
+    candidate=$(ls -t "${RUNTIME_DIR}"/sway-ipc.*.sock 2>/dev/null | head -n 1 || true)
+    [[ -n "$candidate" ]] && SWAYSOCK="$candidate"
 done
 
-# Listen to window closing events via Sway IPC
+[[ -S "$SWAYSOCK" ]] || exit 0
+
 swaymsg -m -t subscribe '["window"]' 2>/dev/null | while read -r line; do
-    if echo "$line" | grep -q '"change":"close"'; then
+    if printf '%s' "$line" | grep -q '"change":"close"'; then
         sleep 0.15
-        TREE=$(swaymsg -t get_tree 2>/dev/null)
-        NUM_WINDOWS=$(echo "$TREE" | grep -E '"app_id":|"window":' | grep -v 'null' | wc -l)
-        if [ "$NUM_WINDOWS" -eq 0 ]; then
-            # Entire screen is empty! Instantly switch to WS 1 and pop up Quick Menu
-            swaymsg "workspace number 1:term" 2>/dev/null || true
-            /usr/bin/foot --title="Cartilage Menu" --app-id="cartilage-menu" /usr/bin/cartilage-menu &
+        TREE=$(swaymsg -t get_tree 2>/dev/null) || continue
+        if command -v jq >/dev/null 2>&1; then
+            NUM_WINDOWS=$(printf '%s' "$TREE" | jq '[.. | objects | select((.app_id? != null) or (.window? != null))] | length' 2>/dev/null || echo 1)
+            FOCUSED_WS=$(swaymsg -t get_workspaces 2>/dev/null | jq -r '.[] | select(.focused == true) | .name // empty' 2>/dev/null || true)
         else
-            # Check if active workspace has no focused/visible windows
-            FOCUSED_WS=$(swaymsg -t get_workspaces 2>/dev/null | grep -B 2 -A 5 '"focused":true' | grep '"name":' | head -1 | cut -d'"' -f4)
-            # If current workspace has no windows and is not Workspace 1, guide user back to Workspace 1
-            if [[ -n "$FOCUSED_WS" && "$FOCUSED_WS" != "1:term" ]]; then
-                WS_WINDOWS=$(echo "$TREE" | grep -A 20 "\"name\":\"$FOCUSED_WS\"" | grep -E '"app_id":|"window":' | grep -v 'null' | wc -l)
-                if [ "$WS_WINDOWS" -eq 0 ]; then
+            NUM_WINDOWS=$(printf '%s' "$TREE" | grep -cE '"app_id":"|"window":[0-9]+' || true)
+            FOCUSED_WS=$(swaymsg -t get_workspaces 2>/dev/null | grep -B 2 -A 5 '"focused":true' | grep '"name":' | head -n 1 | cut -d'"' -f4 || true)
+        fi
+        if [ "${NUM_WINDOWS:-0}" -eq 0 ]; then
+            swaymsg "workspace number 1:term" 2>/dev/null || true
+            /usr/bin/foot --title="Kurogane Menu" --app-id="kurogane-menu" /usr/bin/kurogane-menu &
+        elif [[ -n "$FOCUSED_WS" && "$FOCUSED_WS" != "1:term" ]]; then
+            if command -v jq >/dev/null 2>&1; then
+                WS_WINDOWS=$(printf '%s' "$TREE" | jq --arg ws "$FOCUSED_WS" '[.. | objects | select(.type? == "workspace" and .name? == $ws) | .. | objects | select((.app_id? != null) or (.window? != null))] | length' 2>/dev/null || echo 1)
+                if [ "${WS_WINDOWS:-0}" -eq 0 ]; then
                     swaymsg "workspace number 1:term" 2>/dev/null || true
                 fi
             fi

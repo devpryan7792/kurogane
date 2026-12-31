@@ -202,3 +202,112 @@ fn test_dst_strict_determinism_invariant() {
         "DST violation: identical seeds produced divergent execution traces!"
     );
 }
+
+#[test]
+fn test_dst_overflow_wrap_and_torn_ledger_boundaries() {
+    use kurogane_init::storage::{LedgerBlock, StorageStateLedger, LEDGER_BLOCK_SIZE};
+    use kurogane_init::wayland_wire::{StreamDecodeError, WaylandHeader, WireStreamBuffer};
+    use nix::errno::Errno;
+
+    // 1. registry_ids > 16 fails closed with EPROTO
+    let (c1, _c2) = UnixStream::pair().unwrap();
+    let (s1, _s2) = UnixStream::pair().unwrap();
+    let mut sess = ClientSession::new(c1, s1).unwrap();
+    for id in 2u32..18u32 {
+        let mut req = Vec::with_capacity(12);
+        req.extend_from_slice(&1u32.to_ne_bytes());
+        req.extend_from_slice(&1u16.to_ne_bytes());
+        req.extend_from_slice(&12u16.to_ne_bytes());
+        req.extend_from_slice(&id.to_ne_bytes());
+        sess.client_in_buf.extend_from_slice(&req);
+        assert!(sess.step_client_in().is_ok());
+    }
+    let mut req_overflow = Vec::with_capacity(12);
+    req_overflow.extend_from_slice(&1u32.to_ne_bytes());
+    req_overflow.extend_from_slice(&1u16.to_ne_bytes());
+    req_overflow.extend_from_slice(&12u16.to_ne_bytes());
+    req_overflow.extend_from_slice(&99u32.to_ne_bytes());
+    sess.client_in_buf.extend_from_slice(&req_overflow);
+    assert_eq!(sess.step_client_in(), Err(Errno::EPROTO));
+
+    // 2. ObjectRegistry > 512 fails closed with EPROTO (never silently drops inserts)
+    let (c3, _c4) = UnixStream::pair().unwrap();
+    let (s3, _s4) = UnixStream::pair().unwrap();
+    let mut sess2 = ClientSession::new(c3, s3).unwrap();
+    sess2.register_interface(2, WaylandInterface::Compositor);
+    for id in 3u32..513u32 {
+        let mut req = Vec::with_capacity(12);
+        req.extend_from_slice(&2u32.to_ne_bytes());
+        req.extend_from_slice(&0u16.to_ne_bytes());
+        req.extend_from_slice(&12u16.to_ne_bytes());
+        req.extend_from_slice(&id.to_ne_bytes());
+        sess2.client_in_buf.extend_from_slice(&req);
+        assert!(sess2.step_client_in().is_ok());
+        sess2.server_out_queue.clear();
+    }
+    let mut req513 = Vec::with_capacity(12);
+    req513.extend_from_slice(&2u32.to_ne_bytes());
+    req513.extend_from_slice(&0u16.to_ne_bytes());
+    req513.extend_from_slice(&12u16.to_ne_bytes());
+    req513.extend_from_slice(&9999u32.to_ne_bytes());
+    sess2.client_in_buf.extend_from_slice(&req513);
+    assert_eq!(sess2.step_client_in(), Err(Errno::EPROTO));
+
+    // 3. WireStreamBuffer wrapped > 4096 B frame decodes cleanly; oversized returns Err
+    let mut ring = WireStreamBuffer::<8192>::new();
+    ring.writable_slice_mut()[..7500].fill(0);
+    ring.commit_write(7500);
+    assert_eq!(ring.next_raw_slice().len(), 7500);
+    let mut big = vec![0xABu8; 4500];
+    let mut hdr = [0u8; 8];
+    WaylandHeader {
+        object_id: 5,
+        opcode: 0,
+        size: 4500,
+    }
+    .serialize(&mut hdr);
+    big[..8].copy_from_slice(&hdr);
+    let (p1, p2) = ring.writable_slices_mut();
+    let n1 = p1.len().min(big.len());
+    p1[..n1].copy_from_slice(&big[..n1]);
+    p2[..big.len() - n1].copy_from_slice(&big[n1..]);
+    ring.commit_write(big.len());
+    let decoded = ring.try_next_message().unwrap().unwrap();
+    assert_eq!(decoded.header.size, 4500);
+    assert!(decoded.payload.iter().all(|&b| b == 0xAB));
+
+    let mut tiny = WireStreamBuffer::<32>::new();
+    let mut bad = [0u8; 8];
+    WaylandHeader {
+        object_id: 1,
+        opcode: 0,
+        size: 64,
+    }
+    .serialize(&mut bad);
+    tiny.writable_slice_mut()[..8].copy_from_slice(&bad);
+    tiny.commit_write(8);
+    assert_eq!(
+        tiny.try_next_message(),
+        Err(StreamDecodeError::FrameTooLarge {
+            size: 64,
+            capacity: 32
+        })
+    );
+
+    // 4. Torn ledger: seq1 + seq2 -> corrupt slot 0 -> recovers seq2; 0-byte file -> Err
+    let tmp = std::env::temp_dir().join(format!("dst_ledger_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(StorageStateLedger::write_state(&tmp, b"v1").unwrap(), 1);
+    assert_eq!(StorageStateLedger::write_state(&tmp, b"v2").unwrap(), 2);
+    let mut raw = std::fs::read(&tmp).unwrap();
+    raw[..LEDGER_BLOCK_SIZE].fill(0x55);
+    std::fs::write(&tmp, &raw).unwrap();
+    let rec = StorageStateLedger::read_latest_state(&tmp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.sequence, 2);
+    assert!(LedgerBlock::new(0, b"bad").is_err());
+    std::fs::write(&tmp, b"").unwrap();
+    assert!(StorageStateLedger::read_latest_state(&tmp).is_err());
+    let _ = std::fs::remove_file(&tmp);
+}

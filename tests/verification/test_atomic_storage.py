@@ -36,6 +36,9 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="kurogane_storage_test_") as tmpdir:
         tmp_path = Path(tmpdir)
+        fs_type = subprocess.run(["stat", "-f", "-c", "%T", tmpdir], capture_output=True, text=True).stdout.strip()
+        if fs_type == "tmpfs":
+            print("  [NOTE] /tmp is tmpfs: syncfs is an in-memory no-op and fsck runs on an empty image file.")
         img_path = tmp_path / "data_journal.img"
 
         # 1. Create a 64MB ext4 image with ext4 journaling

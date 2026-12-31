@@ -38,11 +38,11 @@ jobs:
       - name: Cargo Clippy (-D warnings)
         run: cargo clippy --manifest-path crates/kurogane-init/Cargo.toml --all-targets -- -D warnings
 
-      - name: Cargo Test Suite & Property Verification (Proptest 500 cases)
+      - name: Cargo Test Suite & Property Verification
         run: cargo test --manifest-path crates/kurogane-init/Cargo.toml --all-targets -- --nocapture
 
   python-unit:
-    name: Python Package Unit & Property Tests
+    name: Python Package Unit, Schema & Fallback Tests
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -59,21 +59,49 @@ jobs:
       - name: Install Test Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest hypothesis
+          pip install pytest pyyaml jsonschema
 
-      - name: Byte-compile and Import Verification
+      - name: Byte-compile, Import & Type-Hint Evaluation
         run: |
           python3 -m py_compile src/kurogane/*.py
-          PYTHONPATH=src python3 -c "import sys, kurogane; from kurogane import cli, builder, composer, flasher, runner, schema, yaml; print('All Kurogane modules imported successfully on Python ' + sys.version)"
+          PYTHONPATH=src python3 -c "
+          import importlib, inspect, sys, typing
+          for name in ('kurogane', 'kurogane.cli', 'kurogane.builder', 'kurogane.composer', 'kurogane.flasher', 'kurogane.runner', 'kurogane.schema', 'kurogane.yaml'):
+              mod = importlib.import_module(name)
+              for _, obj in inspect.getmembers(mod, inspect.isfunction):
+                  if obj.__module__ == mod.__name__:
+                      typing.get_type_hints(obj)
+              for _, cls in inspect.getmembers(mod, inspect.isclass):
+                  if cls.__module__ == mod.__name__:
+                      for _, meth in inspect.getmembers(cls, inspect.isfunction):
+                          typing.get_type_hints(meth)
+          print('All Kurogane modules and type hints validated on Python ' + sys.version)
+          "
 
-      - name: Run Unit Tests
+      - name: Run Unit Tests (with PyYAML)
         run: |
           PYTHONPATH=src pytest tests/unit/ -v
+
+      - name: Run Unit Tests (zero-dep YAML fallback)
+        run: |
+          PYTHONPATH=src python3 -c "import sys, pytest; sys.modules['yaml'] = None; raise SystemExit(pytest.main(['tests/unit/', '-v']))"
 
       - name: Validate All Recipe Manifests
         run: |
           chmod +x ./kurogane
-          ./kurogane validate recipes/*.yaml recipes/experimental/*.yaml
+          ./kurogane validate recipes/*.yaml recipes/experimental/*.yaml recipes/community/*.yaml
+
+      - name: Verify SIGPIPE Clean Exit
+        run: |
+          python3 -c "
+          import subprocess, sys
+          p = subprocess.Popen(['./kurogane', '--help'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          p.stdout.close()
+          _, err = p.communicate()
+          assert p.returncode == 0, f'Expected exit 0, got {p.returncode}: {err!r}'
+          assert err == b'', f'Expected empty stderr, got {err!r}'
+          print('SIGPIPE probe passed')
+          "
 
   systems-sandbox:
     name: Systems Sandbox & CLI Verification
@@ -90,8 +118,8 @@ jobs:
       - name: Install Toolchain & Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libseccomp-dev uidmap
-          pip install pytest
+          sudo apt-get install -y libseccomp-dev uidmap cryptsetup-bin erofs-utils
+          pip install pytest pyyaml jsonschema
 
       - name: Compile kurogane-init Release Binary
         uses: dtolnay/rust-toolchain@stable
@@ -126,11 +154,11 @@ jobs:
       - name: Run Deterministic Simulation Tests (DST)
         run: cargo test --manifest-path crates/kurogane-init/Cargo.toml --test dst_simulation -- --nocapture
 
-      - name: Run Full Fault Injection & Power-Loss Test Harness
+      - name: Run Fault Injection & Power-Loss Verification Harness
         run: |
-          pip install pytest
+          pip install pytest pyyaml jsonschema
           cargo build --release --manifest-path crates/kurogane-init/Cargo.toml
-          pytest tests/verification/test_power_loss_log_writes.py tests/verification/test_supervisor_fault_injection.py tests/verification/test_hardware_evdev_matrix.py -v
+          pytest tests/verification/ -v
 
       - name: Run Mutation Testing Gate
         run: |

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kurogane"
+version = "4.0.1"
+description = "Immutable Linux appliance builder, composer, and QEMU runner for Kurogane OS"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+schema = ["jsonschema>=4.18"]
+dev = [
+    "pytest>=8.0",
+    "jsonschema>=4.18",
+]
+
+[project.scripts]
+kurogane = "kurogane.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

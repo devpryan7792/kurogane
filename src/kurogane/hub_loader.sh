@@ -1,6 +1,6 @@
 #!/usr/bin/ash
 # ==============================================================================
-# Cartilage OS — Dynamic Hub Bootstrap Loader & Provisioner
+# Kurogane OS — Dynamic Hub Bootstrap Loader & Provisioner
 # Scans exFAT CARTRIDGES partition, renders TTY text boot menu,
 # loop-mounts chosen cartridge, attaches sparse ext4 data persistence,
 # and hands off execution to the appliance /init.
@@ -11,38 +11,103 @@ export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 # ------------------------------------------------------------------------------
 # Mode A: Automated Hub Provisioning / Population Mode
 # ------------------------------------------------------------------------------
-if grep -q "cartilage_populate=1" /proc/cmdline; then
+if grep -Eq '(^|[[:space:]])(kurogane_populate|cartilage_populate)=1([[:space:]]|$)' /proc/cmdline; then
     echo "[hub-populator] Initializing Dynamic Hub exFAT payload..."
     mkdir -p /proc /sys /dev /run /host /mnt/target
-    mountpoint -q /proc || mount -t proc proc /proc
-    mountpoint -q /sys || mount -t sysfs sys /sys
-    mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+    mountpoint -q /proc || mount -t proc proc /proc || { echo "[hub-populator] ERROR: failed to mount /proc" >&2; exit 1; }
+    mountpoint -q /sys || mount -t sysfs sys /sys || { echo "[hub-populator] ERROR: failed to mount /sys" >&2; exit 1; }
+    mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev || { echo "[hub-populator] ERROR: failed to mount /dev" >&2; exit 1; }
 
     modprobe exfat 2>/dev/null || true
     modprobe 9p 2>/dev/null || true
     modprobe 9pnet_virtio 2>/dev/null || true
 
-    echo "[hub-populator] Mounting host filesystem..."
-    mount -t 9p -o trans=virtio hosthub /host 2>/dev/null || \
-    mount -t 9p -o trans=virtio,version=9p2000.L hosthub /host 2>/dev/null || true
+    echo "[hub-populator] Mounting host 9p staging filesystem..."
+    if ! mount -t 9p -o trans=virtio,version=9p2000.L hosthub /host && \
+       ! mount -t 9p -o trans=virtio hosthub /host; then
+        echo "[hub-populator] ERROR: failed to mount hosthub 9p share" >&2
+        exit 1
+    fi
 
-    echo "[hub-populator] Mounting target exFAT device (/dev/vda)..."
-    mount -t exfat /dev/vda /mnt/target 2>/dev/null || mount /dev/vda /mnt/target
+    # Discover exFAT target block device safely instead of hardcoding /dev/vda
+    TARGET_DEV=""
+    for i in $(seq 1 30); do
+        if command -v blkid >/dev/null 2>&1; then
+            TARGET_DEV=$(blkid -L CARTRIDGES 2>/dev/null || true)
+            [ -n "$TARGET_DEV" ] && break
+        fi
+        for d in /dev/vd*[0-9] /dev/sd*[0-9] /dev/vd* /dev/sd*; do
+            [ -b "$d" ] || continue
+            if command -v blkid >/dev/null 2>&1; then
+                fstype=$(blkid -s TYPE -o value "$d" 2>/dev/null || true)
+                if [ "$fstype" = "exfat" ]; then
+                    TARGET_DEV="$d"
+                    break 2
+                fi
+            fi
+        done
+        sleep 0.1
+    done
 
-    mkdir -p /mnt/target/cartridges /mnt/target/data
+    if [ -z "$TARGET_DEV" ]; then
+        echo "[hub-populator] ERROR: Could not discover target exFAT block device!" >&2
+        umount /host || true
+        exit 1
+    fi
+
+    echo "[hub-populator] Mounting target exFAT device (${TARGET_DEV})..."
+    if ! mount -t exfat "$TARGET_DEV" /mnt/target && ! mount "$TARGET_DEV" /mnt/target; then
+        echo "[hub-populator] ERROR: failed to mount ${TARGET_DEV}" >&2
+        umount /host || true
+        exit 1
+    fi
+
+    mkdir -p /mnt/target/cartridges /mnt/target/data || {
+        echo "[hub-populator] ERROR: failed creating target directories" >&2
+        umount /mnt/target || true
+        umount /host || true
+        exit 1
+    }
+
     if [ -d /host/cartridges ]; then
         echo "[hub-populator] Copying cartridges from host staging..."
-        cp -a /host/cartridges/* /mnt/target/cartridges/ 2>/dev/null || true
+        set -- /host/cartridges/*
+        if [ -e "$1" ]; then
+            cp -a /host/cartridges/* /mnt/target/cartridges/ || {
+                echo "[hub-populator] ERROR: failed copying cartridges" >&2
+                sync
+                umount /mnt/target || true
+                umount /host || true
+                exit 1
+            }
+        fi
     fi
+
     if [ -d /host/data ]; then
         echo "[hub-populator] Copying persistent data structures..."
-        cp -a /host/data/* /mnt/target/data/ 2>/dev/null || true
+        set -- /host/data/*
+        if [ -e "$1" ]; then
+            cp -a /host/data/* /mnt/target/data/ || {
+                echo "[hub-populator] ERROR: failed copying persistent data" >&2
+                sync
+                umount /mnt/target || true
+                umount /host || true
+                exit 1
+            }
+        fi
+    fi
+
+    sync
+    if ! umount /mnt/target; then
+        echo "[hub-populator] ERROR: failed to cleanly unmount /mnt/target" >&2
+        exit 1
+    fi
+    if ! umount /host; then
+        echo "[hub-populator] ERROR: failed to cleanly unmount /host" >&2
+        exit 1
     fi
 
     echo "[hub-populator] Payload sync complete. Powering off..."
-    sync
-    umount /mnt/target 2>/dev/null || true
-    umount /host 2>/dev/null || true
     poweroff -f
 fi
 
@@ -51,7 +116,6 @@ fi
 # ------------------------------------------------------------------------------
 TARGET_SYSROOT="${1:-/sysroot}"
 
-# If running standalone (not via mkinitcpio mount_handler), set up virtual mounts
 if [ -z "${CALLED_AS_HOOK:-}" ]; then
     mkdir -p /proc /sys /dev /run /sysroot
     mountpoint -q /proc || mount -t proc proc /proc
@@ -62,10 +126,8 @@ fi
 
 echo "[hub-loader] Probing block devices for CARTRIDGES partition..."
 
-# Give kernel and udev up to 5 seconds to settle and discover USB/virtio drives
 CARTRIDGES_DEV=""
 for i in $(seq 1 50); do
-    # 1. Try blkid by label
     if command -v blkid >/dev/null 2>&1; then
         CARTRIDGES_DEV=$(blkid -L CARTRIDGES 2>/dev/null || true)
         if [ -n "$CARTRIDGES_DEV" ]; then
@@ -73,13 +135,11 @@ for i in $(seq 1 50); do
         fi
     fi
 
-    # 2. Check /dev/disk/by-label/CARTRIDGES
     if [ -b "/dev/disk/by-label/CARTRIDGES" ]; then
         CARTRIDGES_DEV="/dev/disk/by-label/CARTRIDGES"
         break
     fi
 
-    # 3. Direct probe /dev/vd* /dev/sd* /dev/nvme*
     for d in /dev/vd*[0-9] /dev/sd*[0-9] /dev/nvme*n*p* /dev/vd* /dev/sd*; do
         if [ -b "$d" ]; then
             lbl=$(blkid -s LABEL -o value "$d" 2>/dev/null || true)
@@ -103,7 +163,6 @@ fi
 
 echo "[hub-loader] Found CARTRIDGES partition: ${CARTRIDGES_DEV}"
 
-# Mount exFAT partition to /run/hub (read-write to allow updating sparse data.img)
 HUB_MNT="/run/hub"
 mkdir -p "$HUB_MNT"
 modprobe exfat 2>/dev/null || true
@@ -114,14 +173,12 @@ if ! mount -t exfat "$CARTRIDGES_DEV" "$HUB_MNT" 2>/dev/null && \
     exec sh
 fi
 
-# Discover cartridges in /run/hub/cartridges/
 CARTRIDGE_DIR="${HUB_MNT}/cartridges"
 if [ ! -d "$CARTRIDGE_DIR" ]; then
     echo "[hub-loader] ERROR: Cartridge directory ${CARTRIDGE_DIR} not found!" >&2
     exec sh
 fi
 
-# Collect list of images
 set -- "$CARTRIDGE_DIR"/*.img
 if [ ! -f "$1" ]; then
     echo "[hub-loader] ERROR: No cartridge images (*.img) found in ${CARTRIDGE_DIR}!" >&2
@@ -132,7 +189,6 @@ fi
 TOTAL_CARTRIDGES=$#
 CHOSEN_IMG=""
 
-# Detect output console for TTY text menu
 TTY_DEV="/dev/console"
 if [ -w "/dev/tty1" ]; then
     TTY_DEV="/dev/tty1"
@@ -144,19 +200,17 @@ if [ "$TOTAL_CARTRIDGES" -eq 1 ]; then
     CHOSEN_IMG="$1"
     echo "[hub-loader] Single cartridge detected: $(basename "$CHOSEN_IMG") (auto-booting)" > "$TTY_DEV"
 else
-    # Multiple cartridges: render instant TTY text menu
     {
         printf "\033[2J\033[H"
         printf "\033[1;36m============================================================\033[0m\n"
-        printf "\033[1;37m                 CARTILAGE OS — DYNAMIC HUB                 \033[0m\n"
-        printf "\033[1;34m        Ventoy-Style Instant Declarative Appliance Loader   \033[0m\n"
+        printf "\033[1;37m                  KUROGANE OS — DYNAMIC HUB                 \033[0m\n"
+        printf "\033[1;34m            Declarative Appliance Loopback Loader           \033[0m\n"
         printf "\033[1;36m============================================================\033[0m\n\n"
         printf "\033[1;33mAvailable Cartridges:\033[0m\n"
 
         idx=1
         for img in "$@"; do
             bname=$(basename "$img")
-            # Format clean title
             appname=$(echo "$bname" | sed -e 's/cartridge_//' -e 's/\.img//' -e 's/_arch//' -e 's/_alpine//')
             printf "  \033[1;32m[%d]\033[0m %-22s (\033[0;37m%s\033[0m)\n" "$idx" "$appname" "$bname"
             idx=$((idx + 1))
@@ -166,7 +220,6 @@ else
         printf "Select cartridge [1-%d] (default: 1 in 3s): " "$TOTAL_CARTRIDGES"
     } > "$TTY_DEV"
 
-    # Read selection with 3-second timeout
     CHOICE=""
     if read -t 3 -r CHOICE < "$TTY_DEV" 2>/dev/null; then
         :
@@ -174,7 +227,6 @@ else
         CHOICE=""
     fi
 
-    # Validate choice, default to 1 if empty or invalid
     case "$CHOICE" in
         ''|*[!0-9]*) CHOICE=1 ;;
         *)
@@ -184,7 +236,6 @@ else
             ;;
     esac
 
-    # Resolve chosen image
     cur=1
     for img in "$@"; do
         if [ "$cur" -eq "$CHOICE" ]; then
@@ -197,7 +248,6 @@ else
     printf "\n[hub-loader] Booting cartridge [%s]: %s\n\n" "$CHOICE" "$(basename "$CHOSEN_IMG")" > "$TTY_DEV"
 fi
 
-# Loopback mount chosen cartridge into /sysroot (EROFS)
 mkdir -p "$TARGET_SYSROOT"
 modprobe loop 2>/dev/null || true
 modprobe erofs 2>/dev/null || true
@@ -208,7 +258,6 @@ if ! mount -t erofs -o loop,ro "$CHOSEN_IMG" "$TARGET_SYSROOT"; then
     exec sh
 fi
 
-# Check for persistent sparse ext4 data image
 PERSIST_IMG="${HUB_MNT}/data/data.img"
 if [ -f "$PERSIST_IMG" ]; then
     echo "[hub-loader] Found persistent data loop file: ${PERSIST_IMG}"
@@ -223,7 +272,6 @@ fi
 
 echo "[hub-loader] Appliance rootfs preparation complete."
 
-# Standalone execution handoff
 if [ -z "${CALLED_AS_HOOK:-}" ]; then
     echo "[hub-loader] Handing off PID 1 via switch_root..."
     exec switch_root "$TARGET_SYSROOT" /init

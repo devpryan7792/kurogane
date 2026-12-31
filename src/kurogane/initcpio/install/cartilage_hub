@@ -27,7 +27,7 @@ build() {
 
 help() {
     cat <<HELPEOF
-Cartilage OS Dynamic Hub bootstrap hook.
+Kurogane OS Dynamic Hub bootstrap hook.
 Discovers CARTRIDGES exFAT volume, renders TTY text menu, loop-mounts chosen appliance.
 HELPEOF
 }

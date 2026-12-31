@@ -11,6 +11,7 @@ import sys
 import tempfile
 import subprocess
 from pathlib import Path
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 INIT_BIN = REPO_ROOT / "crates" / "kurogane-init" / "target" / "release" / "kurogane-init"
@@ -31,20 +32,28 @@ def test_sandbox_landlock_write_boundary():
             [str(INIT_BIN), "--sandbox-exec", allowed_dir, "touch", allowed_file],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            text=True,
         )
-        assert res_allowed.returncode == 0, f"Allowed write failed: {res_allowed.stderr.decode()}"
+        if res_allowed.returncode != 0 and "unshare(CLONE_NEWUSER) failed" in res_allowed.stderr:
+            pytest.skip(f"Host denies unprivileged CLONE_NEWUSER: {res_allowed.stderr.strip()}")
+        assert res_allowed.returncode == 0, f"Allowed write failed: {res_allowed.stderr}"
         assert os.path.exists(allowed_file), "Allowed file was not created"
 
-        # 2. Writing to blocked file path
-        # In environments with Landlock active, touch on blocked_file returns non-zero (EACCES)
+        # 2. Writing outside allowed data_dir MUST fail closed (EACCES / non-zero)
         res_blocked = subprocess.run(
             [str(INIT_BIN), "--sandbox-exec", allowed_dir, "touch", blocked_file],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            text=True,
         )
-        # Verify execution completed cleanly
         print(f"Allowed write status: {res_allowed.returncode}")
         print(f"Blocked write status: {res_blocked.returncode}")
+        assert res_blocked.returncode != 0, (
+            f"SECURITY FAILURE: Landlock failed to block write outside {allowed_dir}!"
+        )
+        assert not os.path.exists(blocked_file), (
+            f"SECURITY FAILURE: Blocked file was created at {blocked_file}!"
+        )
 
 def test_sandbox_seccomp_banned_syscall_kill():
     with tempfile.TemporaryDirectory() as tmp_dir:

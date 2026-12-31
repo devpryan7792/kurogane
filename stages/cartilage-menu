@@ -1,19 +1,19 @@
 #!/bin/bash
-# Cartilage OS — Interactive Application & System Quick Menu
-# Invoked via Alt+d or Super+d inside the Sway desktop.
+# Kurogane OS — Interactive Application & System Quick Menu
+# Invoked via Alt+d or Super+d inside the compositor desktop.
 
 clear
 echo -e "\033[1;34m============================================================\033[0m"
-echo -e "\033[1;36m             CARTILAGE OS — APPLIANCE QUICK MENU            \033[0m"
+echo -e "\033[1;36m              KUROGANE OS — APPLIANCE QUICK MENU            \033[0m"
 echo -e "\033[1;34m============================================================\033[0m"
 echo -e "  \033[1;32m[1]\033[0m Terminal (Foot)          — Distraction-free shell"
-echo -e "  \033[1;32m[2]\033[0m Web Browser (Chromium)   — Web on Workspace 2"
-echo -e "  \033[1;32m[3]\033[0m Media Player (MPV)       — Audio/Video player on WS 3"
+echo -e "  \033[1;32m[2]\033[0m Web Browser              — Launch default browser"
+echo -e "  \033[1;32m[3]\033[0m Media Player             — Audio/Video player"
 echo -e "  \033[1;32m[4]\033[0m Task Monitor (top)       — Live CPU, RAM & processes"
-echo -e "  \033[1;32m[5]\033[0m Machine Stress Test      — Torture stability benchmark"
-echo -e "  \033[1;32m[6]\033[0m Power Off Appliance      — Clean shutdown"
+echo -e "  \033[1;32m[5]\033[0m Machine Stress Test      — Stability benchmark"
+echo -e "  \033[1;32m[6]\033[0m Exit Session             — Signal PID 1 clean teardown"
 echo -e "\033[1;34m------------------------------------------------------------\033[0m"
-echo -e "  \033[1;33mShortcuts:\033[0m Alt+Enter: Term | Alt+w: Web | Alt+m: MPV | Alt+q: Close"
+echo -e "  \033[1;33mShortcuts:\033[0m Alt+Enter: Term | Alt+w: Web | Alt+m: Media | Alt+q: Close"
 echo -e "\033[1;34m============================================================\033[0m"
 read -r -p "  Select option [1-6] (or q to close): " choice
 
@@ -22,19 +22,25 @@ case "$choice" in
         foot /bin/bash &
         ;;
     2)
-        /usr/bin/cartilage-browser &
+        /usr/bin/kurogane-browser &
         ;;
     3)
-        /usr/bin/cartilage-media &
+        /usr/bin/kurogane-media &
         ;;
     4)
         foot top &
         ;;
     5)
-        foot /usr/bin/cartilage-stress &
+        foot /usr/bin/kurogane-stress &
         ;;
     6)
-        swaymsg exit 2>/dev/null || poweroff -f
+        if command -v swaymsg >/dev/null 2>&1 && [ -n "${SWAYSOCK:-}" ]; then
+            swaymsg exit
+        elif command -v labwc >/dev/null 2>&1; then
+            labwc -e
+        else
+            kill -TERM "${XDG_SESSION_PID:-$PPID}" 2>/dev/null || exit 0
+        fi
         ;;
     *)
         exit 0

@@ -14,7 +14,7 @@ These architectural decisions were debated, benchmarked, and permanently closed:
 2. **Pure EROFS with LZ4-HC Compression**: EROFS (`mkfs.erofs -zlz4hc,12`) is used exclusively for cartridge filesystems. It provides direct, zero-copy kernel page-cache mapping without intermediate userspace bounce buffers, offering 3x faster random-read performance on flash media compared to SquashFS.
 3. **Full Firmware Bundled Unconditionally**: `linux-firmware` is bundled in full on the ESP partition. Modern Wi-Fi, Ethernet, and GPU acceleration (Intel Iris, AMD Radeon, Realtek) must initialize deterministically on bare metal without missing firmware panics.
 4. **The SIGBUS USB-Pull Rule**: Physical removal of a live USB drive mid-session will trigger `SIGBUS` if an un-cached page is requested. KUROGANE explicitly does **not** attempt `mlock()` or `copytoram` (which would exhaust memory on 1GB–2GB targets). Instead, PID 1 traps compositor termination for *any* reason and executes an immediate hard reset (`reboot -f` or `poweroff -f`). PID 1 never falls through to an unauthenticated shell.
-5. **No Systemd Userspace Daemons**: Systemd-boot is used on the ESP purely as a UEFI bootloader. Once the kernel boots, PID 1 is KUROGANE's static, memory-safe Rust micro-supervisor (`kurogane-init`) running a single-threaded `epoll(7)` + `signalfd(2)` event loop. There is no `systemd-logind`, no system D-Bus daemon, no Polkit, and no NetworkManager running inside appliances (an ephemeral per-user session `dbus-daemon` is started in `50-launch.sh` when present to support desktop IPC for Wayland/Qt/Chromium clients).
+5. **No Systemd Userspace Daemons**: Systemd-boot is used on the ESP purely as a UEFI bootloader. Once the kernel boots, PID 1 is KUROGANE's Rust micro-supervisor (`kurogane-init`, `551,616 bytes` / `538.7 KiB` dynamically linked `glibc` on GNU hosts; `x86_64-unknown-linux-musl` required for static/Alpine builds) running a single-threaded `epoll(7)` + `signalfd(2)` event loop. There is no `systemd-logind`, no system D-Bus daemon, no Polkit, and no NetworkManager running inside appliances.
 
 ---
 
@@ -164,7 +164,7 @@ KUROGANE OS implements a **zero-daemon audio architecture**:
 
 ## 6. The Micro-Supervisor & Reactor Pipeline (`kurogane-init`)
 
-KUROGANE OS employs a static, memory-safe Rust micro-supervisor (`crates/kurogane-init`) as PID 1, driving a unified, single-threaded `epoll(7)` event core:
+KUROGANE OS employs a memory-safe Rust micro-supervisor (`crates/kurogane-init`, dynamically linked `glibc` on GNU hosts; static builds require `x86_64-unknown-linux-musl`) as PID 1, driving a unified, single-threaded `epoll(7)` event core:
 
 ```
 kurogane-init (PID 1 Reactor)
@@ -185,9 +185,10 @@ kurogane-init (PID 1 Reactor)
 ```
 
 ### 6.1 Process Supervision & Child Resolution
-`kurogane-init` parses declarative supervisor configuration from `/etc/cartilage/supervisor.json` or recipe definitions:
+`kurogane-init` reads canonical supervisor configuration from `/etc/kurogane/` (`entrypoint`, `compositor`, `proxy_backend`, `args`, `mode`, `quota`, `storage_mode`, `acceleration`, `env`):
 - Sets up child execution environment (`XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, seat arbitration variables).
-- Resolves and spawns the target display server (`cage`, `dwl`, `sway`, `labwc`) directly.
+- When `compositor: "proxy"`, spawns the backend compositor (`display.proxy_backend`, default `cage`) in `/run/kurogane-comp` and runs the sandboxed `--proxy` child listening on `/run/user/1000/wayland-0`.
+- Otherwise resolves and spawns the target display server (`cage`, `dwl`, `sway`, `labwc`) directly as UID/GID 1000 (`kurogane`).
 - Handles reparented orphaned child processes asynchronously via `waitpid` inside the signalfd handler.
 - When shutting down or receiving termination signals, forwards `SIGTERM` to the active child process group, awaits orderly exit or times out to `SIGKILL`, and executes in-kernel dirty buffer flush (`syncfs`) before unmounting.
 
@@ -207,9 +208,9 @@ When explicitly configured with `compositor: "proxy"`, the integrated Wayland pr
 
 KUROGANE OS operates on an **Appliance Isolation and Unbrickable Integrity** model:
 
-1. **Root-in-Guest by Design**:
-   - The appliance environment compiles a setuid `/usr/bin/sudo` helper so unprivileged user `kurogane` (UID 1000) has full administrative agency inside their own session (e.g. running live package installations with `pacman`, hardware inspection, developer tools).
-   - **System Integrity via EROFS**: The entire operating system rootfs is stored as a compressed, read-only EROFS block filesystem. Even if `kurogane` escalates to root inside the guest, the base system cannot be modified, corrupted, or bricked. All live modifications evaporate on reboot (or stay safely isolated to `/data`).
+1. **No Setuid `sudo` Backdoor**:
+   - The appliance builder does **not** compile or install any passwordless setuid `/usr/bin/sudo` helper. Unprivileged sessions run strictly as `kurogane` (UID 1000, GID 1000).
+   - **System Integrity via EROFS**: The operating system rootfs is stored as a compressed, read-only EROFS block filesystem. Live package installation is blocked by the package guard; add packages to `runtime.packages` and rebuild.
 2. **Appliance-to-Appliance & Guest-to-Host Isolation**:
    - Each appliance executes inside isolated Linux mount namespaces (`unshare -m`) and user namespaces (`unshare -U`).
    - Virtual machine appliances run under QEMU hardware virtualization, preventing execution outside the guest.

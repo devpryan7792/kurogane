@@ -96,25 +96,34 @@ def test_ledger_torn_write_and_checksum_verification():
 
 def test_self_healing_quarantine_fallback():
     """
-    Proves that upon unrecoverable storage failure, the supervisor safely quarantines
-    the corrupted volume and mounts a volatile tmpfs overlay to preserve appliance boot.
+    Verifies quarantine behavior honestly:
+    - As root: mounts recovery tmpfs and writes `.quarantined_corruption`.
+    - As non-root: MUST fail closed with `QUARANTINE_FAILED` (`EPERM`) instead of pretending OK.
     """
-    print("\n==> [Epoch 3] Testing Self-Healing Quarantine Fallback...")
+    print("\n==> [Epoch 3] Testing Self-Healing Quarantine Fallback (Fail-Closed on EPERM)...")
     with tempfile.TemporaryDirectory(prefix="kurogane_quarantine_") as tmpdir:
         target_dir = Path(tmpdir) / "data"
         target_dir.mkdir(parents=True, exist_ok=True)
         fake_dev = Path("/dev/corrupted_nvme0n1p2")
 
-        res = run_init("--test-storage-quarantine", str(target_dir), str(fake_dev))
-        assert "QUARANTINE_SUCCESS" in res.stdout
-
-        # Verify quarantine report existence and contents
-        report_file = target_dir / ".quarantined_corruption"
-        assert report_file.exists(), "Quarantine report file was not written!"
-        report_text = report_file.read_text()
-        assert "/dev/corrupted_nvme0n1p2" in report_text
-        assert "Volatile tmpfs overlay engaged" in report_text
-        print("  -> PASS: Self-healing quarantine report verified with volatile tmpfs overlay.")
+        res = run_init("--test-storage-quarantine", str(target_dir), str(fake_dev), check=False)
+        if os.geteuid() != 0:
+            assert res.returncode != 0, (
+                f"Expected quarantine to fail loudly without CAP_SYS_ADMIN, got rc=0 stdout={res.stdout}"
+            )
+            assert "QUARANTINE_FAILED" in res.stderr, f"Unexpected stderr: {res.stderr}"
+            assert not (target_dir / ".quarantined_corruption").exists(), (
+                "Quarantine report must not be written onto rootfs when tmpfs mount fails!"
+            )
+            print("  -> PASS: Non-root quarantine failed closed honestly (EPERM).")
+        else:
+            assert res.returncode == 0 and "QUARANTINE_SUCCESS" in res.stdout
+            report_file = target_dir / ".quarantined_corruption"
+            assert report_file.exists(), "Quarantine report file was not written!"
+            report_text = report_file.read_text()
+            assert "/dev/corrupted_nvme0n1p2" in report_text
+            assert "Volatile tmpfs overlay engaged" in report_text
+            print("  -> PASS: Self-healing quarantine report verified with volatile tmpfs overlay.")
 
 
 if __name__ == "__main__":

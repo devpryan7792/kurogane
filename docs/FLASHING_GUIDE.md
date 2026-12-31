@@ -90,9 +90,9 @@ Do the following **every time** before flashing:
    diskutil eject /dev/disk2
    ```
 
-> `dd` on macOS writes block-by-block with no progress bar; add `| pv` if you installed
-> `pv` (Homebrew) to see a progress meter:
-> `sudo dd if=... of=/dev/disk2 bs=1m | pv -s $(stat -f %z build/kurogane_multiboot.img) > /dev/null`
+> `dd` on macOS writes block-by-block with no progress bar; pipe through `pv` (if installed via
+> Homebrew) to see a progress meter:
+> `pv build/kurogane_multiboot.img | sudo dd of=/dev/disk2 bs=1m`
 
 ---
 

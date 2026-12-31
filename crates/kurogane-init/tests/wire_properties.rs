@@ -2,6 +2,7 @@
 //! ring buffer stream reassembly, and fuzz resilience.
 //! Verified under Domain 1 & Domain 4 Zero-Theater testing criteria.
 
+use kurogane_init::wayland_engine::is_blacklisted_interface as engine_is_blacklisted_interface;
 use kurogane_init::wayland_wire::{
     is_blacklisted_interface, parse_wayland_string, RegistryGlobal, WaylandHeader,
     WireStreamBuffer, BLACKLISTED_INTERFACES,
@@ -87,17 +88,25 @@ proptest! {
         prop_assert_eq!(global.version, version);
     }
 
-    /// Invariant 5: Blacklist filter completeness and sound separation.
+    /// Invariant 5: Blacklist filter completeness in both wire and engine layers.
     #[test]
     fn test_blacklisted_interfaces_exactness(
-        random_suffix in "[a-z0-9_]{1,16}",
+        benign_suffix in "[a-z0-9_]{1,12}",
     ) {
         for &blacklisted in BLACKLISTED_INTERFACES {
             prop_assert!(is_blacklisted_interface(blacklisted));
-            // Suffix alteration must not match
-            let modified = format!("{}_{}", blacklisted, random_suffix);
+            prop_assert!(engine_is_blacklisted_interface(blacklisted));
+            // Wire-layer exact match must reject altered suffixes
+            let modified = format!("{}_{}", blacklisted, benign_suffix);
             prop_assert!(!is_blacklisted_interface(&modified));
         }
+        // Engine-layer substring guard must also catch versioned/prefixed variants
+        prop_assert!(engine_is_blacklisted_interface("wlr_screencopy_unstable_v1"));
+        prop_assert!(engine_is_blacklisted_interface("custom_foreign_toplevel_v2"));
+        let comp_name = format!("wl_compositor_{}", benign_suffix);
+        let shm_name = format!("wl_shm_{}", benign_suffix);
+        prop_assert!(!engine_is_blacklisted_interface(&comp_name));
+        prop_assert!(!engine_is_blacklisted_interface(&shm_name));
     }
 
     /// Invariant 6: WireStreamBuffer arbitrary chunk fragmentation resilience.
@@ -162,18 +171,42 @@ proptest! {
         let _ = parse_wayland_string(&random_bytes, offset);
     }
 
-    /// Invariant 8: Buffer Seal Policy Determinism.
-    /// Non-socket raw descriptor probes must never crash or panic regardless of policy.
+    /// Invariant 8: Buffer Seal Policy Determinism (safe: never mutates live FDs 0..100).
+    /// Tests invalid negative FDs and dedicated test-owned memfds only.
     #[test]
     fn test_buffer_seal_policy_fuzz_safety(
-        raw_fd in -100i32..100i32,
+        neg_fd in -100i32..=-1i32,
+        seal_first in any::<bool>(),
     ) {
         use kurogane_init::BufferSealPolicy;
         use kurogane_init::wayland_wire::inspect_and_enforce_fd;
 
-        let _ = inspect_and_enforce_fd(raw_fd, BufferSealPolicy::Disabled);
-        let _ = inspect_and_enforce_fd(raw_fd, BufferSealPolicy::RejectUnsealed);
-        let _ = inspect_and_enforce_fd(raw_fd, BufferSealPolicy::AutoApplySeals);
+        // Negative invalid descriptors must never panic or crash
+        let _ = inspect_and_enforce_fd(neg_fd, BufferSealPolicy::Disabled);
+        let _ = inspect_and_enforce_fd(neg_fd, BufferSealPolicy::RejectUnsealed);
+        let _ = inspect_and_enforce_fd(neg_fd, BufferSealPolicy::AutoApplySeals);
+
+        // Fresh test-owned memfd only
+        let name = c"proptest_seal_fd";
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_ALLOW_SEALING) };
+        if fd >= 0 {
+            if seal_first {
+                let rc = unsafe {
+                    libc::fcntl(
+                        fd,
+                        libc::F_ADD_SEALS,
+                        libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+                    )
+                };
+                prop_assert_eq!(rc, 0);
+                prop_assert!(inspect_and_enforce_fd(fd, BufferSealPolicy::RejectUnsealed).is_ok());
+            } else {
+                prop_assert!(inspect_and_enforce_fd(fd, BufferSealPolicy::RejectUnsealed).is_err());
+                prop_assert!(inspect_and_enforce_fd(fd, BufferSealPolicy::AutoApplySeals).is_ok());
+                prop_assert!(inspect_and_enforce_fd(fd, BufferSealPolicy::RejectUnsealed).is_ok());
+            }
+            unsafe { libc::close(fd) };
+        }
     }
 
     /// Invariant 9: Differential Stream Fuzzing on Circular Wire Buffer.
@@ -197,15 +230,25 @@ proptest! {
                 ring.commit_write(to_write);
             }
 
-            while let Some(msg) = ring.next_message() {
-                let _ = StaticWaylandFrame::from_parts(
-                    msg.header.object_id,
-                    msg.header.opcode,
-                    msg.payload,
-                    &[],
-                );
-                let _ = parse_registry_bind_payload(msg.payload);
-                let _ = extract_registry_global_interface(msg.payload);
+            loop {
+                match ring.try_next_message() {
+                    Ok(Some(msg)) => {
+                        let _ = StaticWaylandFrame::from_parts(
+                            msg.header.object_id,
+                            msg.header.opcode,
+                            msg.payload,
+                            &[],
+                        );
+                        let _ = parse_registry_bind_payload(msg.payload);
+                        let _ = extract_registry_global_interface(msg.payload);
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        // Reset ring cleanly upon fatal framing error (matches disconnect semantics)
+                        ring = WireStreamBuffer::<1024>::new();
+                        break;
+                    }
+                }
             }
         }
     }

@@ -1,25 +1,20 @@
 """
-Unit and property-style generative tests for kurogane.yaml parser.
-Verifies parsing of JSON, YAML, nested dictionaries, lists, booleans, and comments.
+Unit, differential, and adversarial tests for kurogane.yaml parser.
+Tests both PyYAML (when available) and the pure-Python fallback explicitly.
 """
 
 import json
-import os
 import random
 import string
-import sys
+
 import pytest
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../src")))
-
-from kurogane.yaml import loads
+from kurogane.yaml import _fallback_loads, loads
 
 
 def test_loads_json_fallback():
     data = {"app": "foot", "count": 42, "active": True}
-    raw_json = json.dumps(data)
-    parsed = loads(raw_json)
-    assert parsed == data
+    assert loads(json.dumps(data)) == data
 
 
 def test_loads_simple_yaml_mapping():
@@ -33,8 +28,7 @@ runtime:
     - foot
     - seatd
 """
-    parsed = loads(raw_yaml)
-    assert isinstance(parsed, dict)
+    parsed = _fallback_loads(raw_yaml)
     assert parsed["appliance"]["name"] == "test-app"
     assert parsed["appliance"]["version"] == "1.0.0"
     assert parsed["runtime"]["engine"] == "arch"
@@ -48,10 +42,63 @@ hardware:
   cores: 4       # multi-core allocation
   audio: true    # enable ALSA dmix
 """
-    parsed = loads(raw_yaml)
+    parsed = _fallback_loads(raw_yaml)
     assert parsed["hardware"]["memory"] == "1024M"
     assert parsed["hardware"]["cores"] == 4
     assert parsed["hardware"]["audio"] is True
+
+
+_DIFFERENTIAL_VALID_PROBES = [
+    "",
+    "   # comment only\n",
+    "- https://youtube.com",
+    "- https://example.com/#frag",
+    '"hello \\" # str"',
+    "key: 'it''s # fine'",
+    "a: |\n  # keep\n  line2",
+    "a: >\n  # keep\n  line2",
+    "a: |-\n  # strip\n  line2\n",
+    "a: [x, \"y, z\", w]",
+    "a: {k: 1, m: \"v, 2\"}",
+    "mode: 0755",
+    "mode: 0o755",
+    "flags:\n  - yes\n  - no\n  - on\n  - off\n  - null\n  - ~",
+    "items:\n  - name: first\n    url: https://example.com/#one\n  - name: second\n    count: 2",
+    "empty_list: []\nempty_map: {}",
+    "list_same_indent:\n- alpha\n- beta",
+    "nested:\n  a:\n    b:\n      c: 123",
+    "num_float: 3.14\nnum_neg: -42\nnum_hex: 0x1f",
+    "desc: unquoted value#not-a-comment",
+]
+
+_DIFFERENTIAL_INVALID_PROBES = [
+    '"foo" + "bar"',
+    "a: 1\n    b: 2",
+    "\ta: 1",
+    "just garbage without colon\nand more garbage",
+    "a: [1, 2",
+    "a: {k: 1",
+    'unterminated: "abc',
+    "anchor: &x 1\nalias: *x",
+]
+
+
+@pytest.mark.parametrize("doc", _DIFFERENTIAL_VALID_PROBES)
+def test_fallback_matches_pyyaml_valid_probes(doc):
+    pyyaml = pytest.importorskip("yaml")
+    assert _fallback_loads(doc) == pyyaml.safe_load(doc), f"Mismatch on {doc!r}"
+
+
+@pytest.mark.parametrize("doc", _DIFFERENTIAL_INVALID_PROBES)
+def test_fallback_rejects_invalid_and_unsupported_probes(doc):
+    with pytest.raises(ValueError):
+        _fallback_loads(doc)
+
+
+def test_fallback_recursion_depth_limit():
+    deep = "[" * 1500 + "]" * 1500
+    with pytest.raises(ValueError, match="depth"):
+        _fallback_loads(deep)
 
 
 def _emit_yaml_scalar(value):
@@ -59,7 +106,6 @@ def _emit_yaml_scalar(value):
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
-    # Quote strings explicitly only when needed to exercise unquoted & quoted paths.
     return f'"{value}"' if any(c in value for c in (":", "#", " ")) else value
 
 
@@ -80,12 +126,10 @@ def _emit_yaml_mapping(data, indent=0):
 
 
 def test_generative_yaml_roundtrip():
-    """Generate real YAML documents (never JSON fallback) and verify exact roundtrip."""
     rng = random.Random(0xC0FFEE)
     for _ in range(50):
         data = {}
-        num_sections = rng.randint(1, 3)
-        for s in range(num_sections):
+        for s in range(rng.randint(1, 3)):
             section = {}
             for i in range(rng.randint(1, 4)):
                 key = f"key_{i}"
@@ -101,6 +145,5 @@ def test_generative_yaml_roundtrip():
             data[f"section_{s}"] = section
 
         yaml_text = "\n".join(_emit_yaml_mapping(data)) + "\n"
-        assert not yaml_text.lstrip().startswith("{"), "Must emit YAML, not JSON"
-        parsed = loads(yaml_text)
-        assert parsed == data, f"YAML roundtrip mismatch:\n{yaml_text}\nExpected: {data}\nGot: {parsed}"
+        assert loads(yaml_text) == data
+        assert _fallback_loads(yaml_text) == data

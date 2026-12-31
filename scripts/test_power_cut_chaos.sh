@@ -29,9 +29,17 @@ echo "================================================================="
 
 KERNEL="/boot/vmlinuz-linux"
 INITRD="/boot/initramfs-linux.img"
+if [[ ! -f "${KERNEL}" || ! -f "${INITRD}" ]]; then
+    KERNEL="/var/lib/kurogane/rootfs/boot/vmlinuz-linux"
+    INITRD="/var/lib/kurogane/rootfs/boot/initramfs-linux.img"
+fi
 
 if [[ ! -f "${KERNEL}" || ! -f "${INITRD}" ]]; then
-    echo "Error: Host kernel or initramfs not found at ${KERNEL}" >&2
+    echo "Error: Kernel or initramfs not found at /boot/* or /var/lib/kurogane/rootfs/boot/*" >&2
+    exit 1
+fi
+if [[ ! -r "${KERNEL}" || ! -r "${INITRD}" ]]; then
+    echo "Error: Kernel or initramfs is not readable by current user (${KERNEL}, ${INITRD}); run as root or grant read permission." >&2
     exit 1
 fi
 
@@ -119,14 +127,14 @@ GUEST_PAYLOAD
     # Immediately replay journal and check filesystem integrity via kurogane-init
     FSCK_OUT=$("${INIT_BIN}" --test-storage-fsck "${TEST_IMG}" 2>&1)
 
-    # Verify fsck.ext4 exit code: 0 (clean) or 1 (errors corrected / journal replayed)
+    # Verify fsck.ext4 bitmask: only 0 (clean) or 1 (errors corrected / journal replayed) is acceptable
     set +e
     fsck.ext4 -p -f "${TEST_IMG}" >/dev/null 2>&1
     FSCK_CODE=$?
     set -e
 
-    if [[ ${FSCK_CODE} -gt 1 ]]; then
-        echo "[FAIL] Unrecoverable corruption detected! (exit code: ${FSCK_CODE})"
+    if [[ $((FSCK_CODE & ~1)) -ne 0 ]]; then
+        echo "[FAIL] Unrecoverable corruption detected! (fsck bitmask exit code: ${FSCK_CODE})"
         exit 1
     fi
 

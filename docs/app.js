@@ -95,38 +95,50 @@ class Cartridge3DViewer {
     this.frameCount = 0;
     this.lastTime = performance.now();
 
+    this.retries = 0;
+    this.maxRetries = 5;
     this.init();
   }
 
   init() {
-    if (typeof THREE === 'undefined') {
-      console.warn('Three.js not loaded yet. Retrying...');
-      setTimeout(() => this.init(), 200);
+    try {
+      if (typeof THREE === 'undefined') {
+        if (this.retries < this.maxRetries) {
+          this.retries += 1;
+          setTimeout(() => this.init(), 250);
+        } else {
+          this.showFallback('3D preview unavailable (Three.js offline)');
+        }
+        return;
+      }
+
+      const width = this.canvas.clientWidth || 320;
+      const height = this.canvas.clientHeight || 240;
+
+      // 1. Scene
+      this.scene = new THREE.Scene();
+
+      // 2. Camera
+      this.camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 100);
+      this.camera.position.set(0, 3.2, 7.5);
+      this.camera.lookAt(0, 0, 0);
+
+      // 3. Renderer
+      this.renderer = new THREE.WebGLRenderer({
+        canvas: this.canvas,
+        antialias: true,
+        alpha: true,
+        powerPreference: 'high-performance'
+      });
+      this.renderer.setSize(width, height);
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    } catch (err) {
+      console.warn('WebGL initialization failed:', err);
+      this.showFallback('3D preview disabled (WebGL unavailable)');
       return;
     }
-
-    const width = this.canvas.clientWidth;
-    const height = this.canvas.clientHeight;
-
-    // 1. Scene
-    this.scene = new THREE.Scene();
-
-    // 2. Camera
-    this.camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 100);
-    this.camera.position.set(0, 3.2, 7.5);
-    this.camera.lookAt(0, 0, 0);
-
-    // 3. Renderer
-    this.renderer = new THREE.WebGLRenderer({
-      canvas: this.canvas,
-      antialias: true,
-      alpha: true,
-      powerPreference: 'high-performance'
-    });
-    this.renderer.setSize(width, height);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     // 4. Lighting
     const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
@@ -152,6 +164,15 @@ class Cartridge3DViewer {
 
     // 7. Render Loop
     this.animate();
+  }
+
+  showFallback(message) {
+    if (!this.canvas || !this.canvas.parentElement) return;
+    this.canvas.style.display = 'none';
+    const note = document.createElement('div');
+    note.style.cssText = 'display:flex;align-items:center;justify-content:center;height:100%;color:#94a3b8;font-family:monospace;font-size:0.85rem;padding:1rem;text-align:center;';
+    note.textContent = message;
+    this.canvas.parentElement.appendChild(note);
   }
 
   buildAssembly() {
@@ -228,9 +249,9 @@ class Cartridge3DViewer {
     this.cartridgeGroup.add(pcbMesh);
     this.layers.push(pcbMesh);
 
-    // Layer 4: Static Rust Micro-Supervisor Core Die (PID 1)
+    // Layer 4: Rust Micro-Supervisor Core Die (PID 1)
     const cpuGroup = new THREE.Group();
-    cpuGroup.userData = { explodeOffset: 0.35, name: 'kurogane-init (453 KB)' };
+    cpuGroup.userData = { explodeOffset: 0.35, name: 'kurogane-init (538.7 KiB)' };
     const cpuGeo = new THREE.BoxGeometry(1.2, 0.12, 1.2);
     const cpuMesh = new THREE.Mesh(cpuGeo, siliconMat);
     cpuGroup.add(cpuMesh);
@@ -474,12 +495,12 @@ class BootSimulator {
 
     const startTime = performance.now();
 
-    // Simulation targets in seconds
-    const targetAlpine = 2.14;
+    // Simulation targets in seconds (illustrative preview aligned with BENCHMARKS.md)
+    const targetAlpine = 4.29;
     const targetArch = 5.63;
-    const targetUbuntu = 24.50;
+    const targetUbuntu = 18.40;
 
-    // Accelerated preview factor (compress 24.5s into ~3.5s of real-time viewing)
+    // Accelerated preview factor (compress 18.4s into ~2.6s of real-time viewing)
     const timeScale = 7.0; 
 
     const step = () => {
@@ -543,7 +564,7 @@ class BootSimulator {
 // ============================================================================
 class RecipeStudio {
   constructor() {
-    this.distro = 'alpine';
+    this.distro = 'arch';
     this.app = 'foot';
     this.storage = 'ephemeral';
     this.sandbox = 'strict';
@@ -594,103 +615,121 @@ class RecipeStudio {
   }
 
   updatePreview() {
-    // Determine metrics based on combination
-    let sizeMb = 44.8;
-    let bootSec = 2.1;
-    let ramMb = 58;
-    let pkgList = [];
-    let commandStr = '';
-
-    if (this.distro === 'alpine') {
-      if (this.app === 'foot') {
-        sizeMb = 44.6;
-        bootSec = 2.1;
-        ramMb = 58;
-        pkgList = ['foot', 'eudev', 'seatd', 'cage'];
-        commandStr = 'cage -s -- foot';
-      } else if (this.app === 'mousepad') {
-        sizeMb = 44.8;
-        bootSec = 2.14;
-        ramMb = 57.6;
-        pkgList = ['mousepad', 'eudev', 'seatd', 'cage'];
-        commandStr = 'cage -s -- mousepad';
-      } else if (this.app === 'mpv') {
-        sizeMb = 68.2;
-        bootSec = 2.4;
-        ramMb = 82;
-        pkgList = ['mpv', 'alsa-utils', 'eudev', 'seatd', 'cage'];
-        commandStr = 'cage -s -- mpv --vo=gpu /data/sample.mp4';
-      } else {
-        sizeMb = 120.0;
-        bootSec = 2.8;
-        ramMb = 110;
-        pkgList = ['cage', 'seatd', this.app];
-        commandStr = `cage -s -- ${this.app}`;
+    const recipeMap = {
+      foot: 'recipes/terminal-foot.yaml',
+      chromium: 'recipes/browser-chromium.yaml',
+      vlc: 'recipes/media-vlc.yaml',
+      mousepad: 'recipes/editor-mousepad.yaml',
+      mpv: 'recipes/media-mpv.yaml'
+    };
+    const appMeta = {
+      foot: {
+        sizeMb: this.distro === 'alpine' ? 'N/A' : '519.2 MB',
+        bootSec: this.distro === 'alpine' ? 'planned' : '~1.8s',
+        ramMb: this.distro === 'alpine' ? 'planned' : '85 MiB',
+        pkgs: ['foot', 'cage', 'seatd'],
+        entrypoint: '/usr/bin/foot',
+        args: [],
+        network: true,
+        audio: false,
+        memory: '1024M',
+        mode: 'desktop'
+      },
+      chromium: {
+        sizeMb: this.distro === 'alpine' ? 'N/A' : '741 MB',
+        bootSec: this.distro === 'alpine' ? 'planned' : '5.63s',
+        ramMb: this.distro === 'alpine' ? 'planned' : '552 MiB',
+        pkgs: ['chromium', 'cage', 'seatd', 'ttf-dejavu'],
+        entrypoint: '/usr/bin/chromium',
+        args: ['--ozone-platform=wayland', 'https://duckduckgo.com'],
+        network: true,
+        audio: true,
+        memory: '2048M',
+        mode: 'kiosk'
+      },
+      vlc: {
+        sizeMb: this.distro === 'alpine' ? 'N/A' : '716.3 MB',
+        bootSec: this.distro === 'alpine' ? 'planned' : '~2.8s',
+        ramMb: this.distro === 'alpine' ? 'planned' : '340 MiB',
+        pkgs: ['vlc', 'vlc-gui-qt', 'qt5-wayland', 'cage', 'seatd'],
+        entrypoint: '/usr/bin/vlc',
+        args: [],
+        network: true,
+        audio: true,
+        memory: '1024M',
+        mode: 'desktop'
+      },
+      mousepad: {
+        sizeMb: this.distro === 'alpine' ? '44.8 MB*' : '1.14 GB',
+        bootSec: this.distro === 'alpine' ? '4.29s*' : '30.21s',
+        ramMb: this.distro === 'alpine' ? '57.6 MiB*' : '262 MiB',
+        pkgs: ['mousepad', 'cage', 'seatd'],
+        entrypoint: '/usr/bin/mousepad',
+        args: [],
+        network: false,
+        audio: false,
+        memory: '1024M',
+        mode: 'desktop'
+      },
+      mpv: {
+        sizeMb: this.distro === 'alpine' ? 'N/A' : '773.0 MB',
+        bootSec: this.distro === 'alpine' ? 'planned' : '~5.5s',
+        ramMb: this.distro === 'alpine' ? 'planned' : '344 MiB',
+        pkgs: ['mpv', 'cage', 'seatd'],
+        entrypoint: '/usr/bin/mpv',
+        args: ['--player-operation-mode=pseudo-gui', '--idle=yes'],
+        network: true,
+        audio: true,
+        memory: '1024M',
+        mode: 'desktop'
       }
-    } else {
-      // Arch Linux
-      if (this.app === 'foot') {
-        sizeMb = 519.2;
-        bootSec = 4.5;
-        ramMb = 289;
-        pkgList = ['foot', 'seatd', 'cage'];
-        commandStr = 'cage -s -- foot';
-      } else if (this.app === 'chromium') {
-        sizeMb = 785.0;
-        bootSec = 5.63;
-        ramMb = 505;
-        pkgList = ['chromium', 'seatd', 'cage'];
-        commandStr = 'cage -s -- chromium --ozone-platform=wayland --kiosk https://github.com';
-      } else if (this.app === 'vlc') {
-        sizeMb = 716.3;
-        bootSec = 5.8;
-        ramMb = 324;
-        pkgList = ['vlc', 'seatd', 'cage', 'qt5-wayland'];
-        commandStr = 'cage -s -- vlc --fullscreen';
-      } else {
-        sizeMb = 650.0;
-        bootSec = 5.2;
-        ramMb = 310;
-        pkgList = ['cage', 'seatd', this.app];
-        commandStr = `cage -s -- ${this.app}`;
-      }
-    }
+    };
+    const meta = appMeta[this.app] || appMeta.foot;
+    const storageMode = this.storage === 'host_access' ? 'host-access' : this.storage;
+    const compositor = this.sandbox === 'strict' ? 'proxy' : 'cage';
+    const argsBlock = meta.args.length
+      ? `  args:\n${meta.args.map((a) => `    - "${a}"`).join('\n')}`
+      : '  args: []';
+    const proxyLine = compositor === 'proxy' ? '\n  proxy_backend: cage' : '';
 
-    // Update telemetry readouts
-    if (this.valSize) this.valSize.textContent = `${sizeMb} MB`;
-    if (this.valBoot) this.valBoot.textContent = `~${bootSec}s`;
-    if (this.valRam) this.valRam.textContent = `${ramMb} MB`;
+    if (this.valSize) this.valSize.textContent = meta.sizeMb;
+    if (this.valBoot) this.valBoot.textContent = meta.bootSec;
+    if (this.valRam) this.valRam.textContent = meta.ramMb;
 
-    // Render Clean YAML
-    const yaml = `# Kurogane Appliance Recipe (v2.0 Locked)
-name: "${this.app}-${this.distro}"
-description: "High-performance immutable ${this.app} appliance"
-engine: "${this.distro}"
+    // Emit valid YAML matching spec/kurogane.schema.json
+    const alpineNote = this.distro === 'alpine'
+      ? '# Note: local builder supports runtime.engine=arch (glibc); alpine/musl is not yet wired.\n'
+      : '';
+    const yaml = `${alpineNote}appliance:
+  name: ${this.app}
+  version: "1.0.0"
+  description: "Immutable ${this.app} appliance"
+  author: "Kurogane Project"
 
-storage:
-  mode: "${this.storage}"
-  mountpoint: "/data"
-  format: "ext4"
-  journal: ${this.storage === 'persistent' ? 'true' : 'false'}
-
-sandbox:
-  profile: "${this.sandbox}"
-  landlock: ${this.sandbox === 'strict'}
-  seccomp_bpf: true
-  unshare_mount: true
+runtime:
+  engine: ${this.distro}
+  packages:
+${meta.pkgs.map((p) => `    - ${p}`).join('\n')}
+  environment:
+    XDG_CURRENT_DESKTOP: Wayland
 
 display:
-  backend: "wayland"
-  compositor: "cage"
-  seat_arbiter: "seatd"
-  session_uid: 1000
+  compositor: ${compositor}${proxyLine}
+  mode: ${meta.mode}
+  entrypoint: ${meta.entrypoint}
+${argsBlock}
 
-packages:
-${pkgList.map((p) => `  - ${p}`).join('\n')}
+storage:
+  mode: ${storageMode}
+  quota: "512M"
+  mount_point: /data
 
-entrypoint:
-  command: "${commandStr}"
-  restart_on_exit: false
+hardware:
+  network: ${meta.network}
+  audio: ${meta.audio}
+  acceleration: auto
+  memory: "${meta.memory}"
+  cores: 2
 `;
 
     if (this.codeDisplay) {
@@ -698,7 +737,9 @@ entrypoint:
     }
 
     if (this.cliCommand) {
-      this.cliCommand.textContent = `./kurogane build recipes/${this.app}-${this.distro}.yaml && ./kurogane run recipes/${this.app}-${this.distro}.yaml`;
+      const recipePath = recipeMap[this.app] || 'recipes/terminal-foot.yaml';
+      const sealFlag = this.sandbox === 'strict' ? ' --enforce-seals' : '';
+      this.cliCommand.textContent = `./kurogane validate ${recipePath} && ./kurogane build ${recipePath} && ./kurogane run ${recipePath}${sealFlag}`;
     }
   }
 }
@@ -711,49 +752,40 @@ class QemuTerminal {
     this.screen = document.getElementById('terminal-screen');
     this.currentTab = 'foot';
     this.scanlinesActive = true;
+    this.timers = [];
 
     this.logs = {
       foot: [
-        { ts: '0.000', tag: '[KERNEL]', text: 'Linux 6.12.10-arch1-1 SMP PREEMPT_DYNAMIC x86_64' },
-        { ts: '0.120', tag: '[DRM]', text: 'virtio-gpu-pci: 1920x1080@60Hz scanout registered (/dev/dri/card0)' },
-        { ts: '0.340', tag: '[EROFS]', text: 'mounted read-only block dev /dev/vda (lz4hc, 4KB blocks, zero-copy)' },
-        { ts: '0.450', tag: '[INIT]', text: 'kurogane-init: static micro-supervisor started (PID 1, 453 KB)' },
-        { ts: '0.453', tag: '[INIT]', text: 'epoll(7) event core initialized with signalfd(2) [SIGCHLD, SIGTERM]' },
-        { ts: '0.510', tag: '[SANDBOX]', text: 'applying zero-allocation Landlock LSM & Seccomp-BPF filters' },
-        { ts: '0.512', tag: '[SEATD]', text: 'arbitrating /dev/dri/card0 and /dev/input/* to UID 1000 (no D-Bus)' },
-        { ts: '0.820', tag: '[WAYLAND]', text: 'cage: Wayland socket listening on /run/user/1000/wayland-0' },
-        { ts: '1.240', tag: '[WORKLOAD]', text: 'foot: client surface attached (PID 42, 60 FPS, 0 tear)' },
-        { ts: '2.140', tag: '[STATUS]', text: 'APPLIANCE READY // Cold boot completed in 2.140s // Idle RAM: 58MB', pass: true }
+        { ts: 'DEMO', tag: '[KERNEL]', text: 'Illustrative Linux boot into read-only EROFS /dev/vda (lz4hc)' },
+        { ts: 'DEMO', tag: '[INIT]', text: 'kurogane-init: Rust micro-supervisor started (PID 1, 538.7 KiB glibc build)' },
+        { ts: 'DEMO', tag: '[INIT]', text: 'epoll(7) event core initialized with signalfd(2) [SIGCHLD, SIGTERM, SIGINT, SIGPWR]' },
+        { ts: 'DEMO', tag: '[SANDBOX]', text: 'pre_exec Landlock LSM + Seccomp-BPF denylist applied before execve' },
+        { ts: 'DEMO', tag: '[SEATD]', text: 'seatd -u kurogane -g kurogane arbitrating /dev/dri/card0' },
+        { ts: 'DEMO', tag: '[WAYLAND]', text: 'cage compositor serving /run/user/1000/wayland-0' },
+        { ts: 'DEMO', tag: '[STATUS]', text: 'Simulated demo complete (BENCHMARKS.md Foot Arch: ~1.8s, 85 MiB idle RAM)', pass: true }
       ],
       chromium: [
-        { ts: '0.000', tag: '[KERNEL]', text: 'Linux 6.12.10-arch1-1 SMP PREEMPT_DYNAMIC x86_64' },
-        { ts: '0.240', tag: '[EROFS]', text: 'mounted cartridge_chromium_arch.img (785 MB, lz4hc,12)' },
-        { ts: '0.360', tag: '[INIT]', text: 'kurogane-init: signalfd epoll reactor engaged' },
-        { ts: '0.420', tag: '[SECURITY]', text: 'unshare(CLONE_NEWNS) + pivot_root hermetic jail confirmed' },
-        { ts: '0.890', tag: '[SEATD]', text: 'seatd session active on tty1 for user cartilage (UID 1000)' },
-        { ts: '1.450', tag: '[WAYLAND]', text: 'cage compositor initialized via virtio-gpu atomic modesetting' },
-        { ts: '2.840', tag: '[CHROMIUM]', text: 'OzonePlatformWayland: connected to wayland-0 display server' },
-        { ts: '4.100', tag: '[V8]', text: 'Chromium Kiosk viewport attached (1920x1080, hardware accelerated)' },
-        { ts: '5.630', tag: '[STATUS]', text: 'KIOSK READY // Cold boot in 5.630s // No mutable state drift', pass: true }
+        { ts: 'DEMO', tag: '[KERNEL]', text: 'Illustrative Arch glibc cartridge boot: cartridge_chromium_arch.img (741 MB)' },
+        { ts: 'DEMO', tag: '[INIT]', text: 'kurogane-init: signalfd epoll reactor engaged' },
+        { ts: 'DEMO', tag: '[SEATD]', text: 'seatd session active on tty1 for user kurogane (UID 1000)' },
+        { ts: 'DEMO', tag: '[WAYLAND]', text: 'cage compositor initialized (virtio-gpu-pci / software fallback)' },
+        { ts: 'DEMO', tag: '[CHROMIUM]', text: 'Chromium Ozone Wayland connected to wayland-0' },
+        { ts: 'DEMO', tag: '[STATUS]', text: 'Simulated demo complete (BENCHMARKS.md Chromium Arch: 5.63s, 552 MiB idle RAM)', pass: true }
       ],
       tests: [
-        { ts: '0.010', tag: '[SUITE]', text: 'Kurogane Systems Verification Harness (Tier-1 Zero-Theater)' },
-        { ts: '0.120', tag: '[TEST 01]', text: 'epoll signalfd orphan reaping: 1,000 sub-processes reaped [PASS]', pass: true },
-        { ts: '0.280', tag: '[TEST 02]', text: 'zero-allocation pre_exec seccomp rule compile: zero heap allocs [PASS]', pass: true },
-        { ts: '0.440', tag: '[TEST 03]', text: 'ext4 transactional persistence: crash replay test passed [PASS]', pass: true },
-        { ts: '0.620', tag: '[TEST 04]', text: 'SIGBUS USB-pull simulation: immediate clean hard reboot trapped [PASS]', pass: true },
-        { ts: '0.850', tag: '[TEST 05]', text: 'FUSE absence verification: kernel D-state immunity confirmed [PASS]', pass: true },
-        { ts: '1.120', tag: '[TEST 06]', text: 'Wayland seatd mediation: unprivileged socket IPC handoff verified [PASS]', pass: true },
-        { ts: '1.450', tag: '[STATUS]', text: 'ALL VERIFICATION CRITERIA MET // 100% Deterministic', pass: true }
+        { ts: 'INFO', tag: '[RUST]', text: 'cargo test --manifest-path crates/kurogane-init/Cargo.toml -> 112 passed, 0 failed', pass: true },
+        { ts: 'INFO', tag: '[VERIFY]', text: 'pytest tests/verification/ -> 21 passed, 3 skipped (host/KVM limits), 0 failed', pass: true },
+        { ts: 'INFO', tag: '[SECCOMP]', text: 'bash tests/verification/test_seccomp_confinement.sh -> 12/12 blocked syscalls killed (SIGSYS)', pass: true },
+        { ts: 'INFO', tag: '[NOTE]', text: 'unshare(CLONE_NEWUSER) and dm-log-writes require elevated host privileges' }
       ],
       multiboot: [
-        { ts: '0.000', tag: '[COMPOSE]', text: './kurogane compose -o build/kurogane_multiboot.img ...' },
-        { ts: '0.220', tag: '[GPT]', text: 'generating GPT partition table with protective MBR' },
-        { ts: '0.450', tag: '[ESP]', text: 'staging 128 MB FAT32 UEFI partition (systemd-boot + kernel)' },
-        { ts: '0.820', tag: '[CART 1]', text: 'injecting raw EROFS block: cartridge_foot_arch.img (519.2 MB)' },
-        { ts: '1.450', tag: '[CART 2]', text: 'injecting raw EROFS block: cartridge_chromium_arch.img (785.0 MB)' },
-        { ts: '2.100', tag: '[DATA]', text: 'initializing ext4 user storage block with data=journal' },
-        { ts: '2.840', tag: '[FLASH]', text: 'multiboot USB disk image ready // Flash with ./kurogane flash', pass: true }
+        { ts: 'DEMO', tag: '[COMPOSE]', text: './kurogane compose -o build/kurogane_multiboot.img recipes/terminal-foot.yaml recipes/browser-chromium.yaml' },
+        { ts: 'DEMO', tag: '[GPT]', text: 'generating 1 MiB-aligned GPT partition table with protective MBR' },
+        { ts: 'DEMO', tag: '[ESP]', text: 'staging 128 MB FAT32 UEFI partition (Mode 1; 256 MB for Mode 2 Hub)' },
+        { ts: 'DEMO', tag: '[CART 1]', text: 'CART1: cartridge_foot_arch.img (519.2 MB)' },
+        { ts: 'DEMO', tag: '[CART 2]', text: 'CART2: cartridge_chromium_arch.img (741 MB)' },
+        { ts: 'DEMO', tag: '[DATA]', text: 'CARTDATA: 256 MB ext4 persistent partition' },
+        { ts: 'DEMO', tag: '[FLASH]', text: 'Flash safely with: sudo ./kurogane flash --target /dev/sdX ...', pass: true }
       ]
     };
 
@@ -787,21 +819,29 @@ class QemuTerminal {
 
   renderLogs() {
     if (!this.screen) return;
+    this.timers.forEach((id) => clearTimeout(id));
+    this.timers = [];
     this.screen.innerHTML = '';
     const lines = this.logs[this.currentTab] || [];
 
     lines.forEach((line, index) => {
-      setTimeout(() => {
+      const id = setTimeout(() => {
         const div = document.createElement('div');
         div.className = 'log-line';
-        div.innerHTML = `
-          <span class="log-ts">[${line.ts}]</span>
-          <span class="log-tag">${line.tag}</span>
-          <span class="${line.pass ? 'log-pass' : ''}">${line.text}</span>
-        `;
+        const tsSpan = document.createElement('span');
+        tsSpan.className = 'log-ts';
+        tsSpan.textContent = `[${line.ts}]`;
+        const tagSpan = document.createElement('span');
+        tagSpan.className = 'log-tag';
+        tagSpan.textContent = line.tag;
+        const msgSpan = document.createElement('span');
+        if (line.pass) msgSpan.className = 'log-pass';
+        msgSpan.textContent = line.text;
+        div.append(tsSpan, ' ', tagSpan, ' ', msgSpan);
         this.screen.appendChild(div);
         this.screen.scrollTop = this.screen.scrollHeight;
       }, index * 80);
+      this.timers.push(id);
     });
   }
 }

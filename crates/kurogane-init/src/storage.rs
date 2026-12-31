@@ -4,7 +4,9 @@
 
 use crate::{KuroganeError, VerityConfig};
 use nix::mount::{mount, umount2, MntFlags, MsFlags};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,9 +19,9 @@ pub enum StorageMode {
     Ephemeral,
 }
 
-/// Bitwise CRC32C (Castagnoli polynomial 0x82F63B78) for hardware-grade data checksumming.
-pub fn crc32c(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
+/// Incremental bitwise CRC32C (Castagnoli polynomial 0x82F63B78).
+#[inline]
+pub fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         crc ^= byte as u32;
         for _ in 0..8 {
@@ -30,7 +32,12 @@ pub fn crc32c(data: &[u8]) -> u32 {
             }
         }
     }
-    !crc
+    crc
+}
+
+/// Bitwise CRC32C (Castagnoli polynomial 0x82F63B78) for hardware-grade data checksumming.
+pub fn crc32c(data: &[u8]) -> u32 {
+    !crc32c_update(0xFFFF_FFFF, data)
 }
 
 pub const LEDGER_MAGIC: u32 = 0x4C52_554B; // "KURL" in LE
@@ -52,23 +59,30 @@ pub struct LedgerBlock {
 }
 
 impl LedgerBlock {
+    /// Zero-allocation CRC32C over the entire 4096-byte block except the 4-byte `checksum` field
+    /// (covers `magic`, `version`, `sequence`, `payload_len`, and all `4072` payload bytes).
     fn compute_checksum(
         magic: u32,
         version: u32,
         sequence: u64,
         payload_len: u32,
-        payload: &[u8],
+        payload: &[u8; LEDGER_MAX_PAYLOAD],
     ) -> u32 {
-        let mut buf = Vec::with_capacity(20 + payload.len());
-        buf.extend_from_slice(&magic.to_le_bytes());
-        buf.extend_from_slice(&version.to_le_bytes());
-        buf.extend_from_slice(&sequence.to_le_bytes());
-        buf.extend_from_slice(&payload_len.to_le_bytes());
-        buf.extend_from_slice(payload);
-        crc32c(&buf)
+        let mut crc = 0xFFFF_FFFF;
+        crc = crc32c_update(crc, &magic.to_le_bytes());
+        crc = crc32c_update(crc, &version.to_le_bytes());
+        crc = crc32c_update(crc, &sequence.to_le_bytes());
+        crc = crc32c_update(crc, &payload_len.to_le_bytes());
+        crc = crc32c_update(crc, payload);
+        !crc
     }
 
     pub fn new(sequence: u64, payload: &[u8]) -> Result<Self, KuroganeError> {
+        if sequence == 0 {
+            return Err(KuroganeError::StorageError(
+                "Ledger sequence number must be >= 1".into(),
+            ));
+        }
         if payload.len() > LEDGER_MAX_PAYLOAD {
             return Err(KuroganeError::StorageError(
                 "Payload exceeds maximum ledger block size (4072 bytes)".into(),
@@ -76,26 +90,30 @@ impl LedgerBlock {
         }
 
         let payload_len = payload.len() as u32;
-        let checksum =
-            Self::compute_checksum(LEDGER_MAGIC, LEDGER_VERSION, sequence, payload_len, payload);
-        let mut block = Self {
+        let mut fixed_payload = [0u8; LEDGER_MAX_PAYLOAD];
+        fixed_payload[..payload.len()].copy_from_slice(payload);
+        let checksum = Self::compute_checksum(
+            LEDGER_MAGIC,
+            LEDGER_VERSION,
+            sequence,
+            payload_len,
+            &fixed_payload,
+        );
+        Ok(Self {
             magic: LEDGER_MAGIC,
             version: LEDGER_VERSION,
             sequence,
             checksum,
             payload_len,
-            payload: [0u8; LEDGER_MAX_PAYLOAD],
-        };
-        block.payload[..payload.len()].copy_from_slice(payload);
-        Ok(block)
+            payload: fixed_payload,
+        })
     }
 
     pub fn verify(&self) -> bool {
-        if self.magic != LEDGER_MAGIC || self.version != LEDGER_VERSION {
+        if self.magic != LEDGER_MAGIC || self.version != LEDGER_VERSION || self.sequence == 0 {
             return false;
         }
-        let len = self.payload_len as usize;
-        if len > LEDGER_MAX_PAYLOAD {
+        if (self.payload_len as usize) > LEDGER_MAX_PAYLOAD {
             return false;
         }
         Self::compute_checksum(
@@ -103,7 +121,7 @@ impl LedgerBlock {
             self.version,
             self.sequence,
             self.payload_len,
-            &self.payload[..len],
+            &self.payload,
         ) == self.checksum
     }
 
@@ -131,28 +149,71 @@ impl LedgerBlock {
 }
 
 /// Dual-block ping-pong persistence engine (Domain 2 storage consistency).
-/// Alternates between Slot 0 (offset 0) and Slot 1 (offset 4096).
+/// Alternates between Slot 0 (offset 0) and Slot 1 (offset 4096) with `O_DSYNC | O_NOFOLLOW` and `flock`.
 pub struct StorageStateLedger;
 
 impl StorageStateLedger {
-    /// Reads the latest valid state block from the dual-slot ledger file.
-    /// Selects the verified block with the highest sequence number.
-    pub fn read_latest_state(path: &Path) -> Result<Option<LedgerBlock>, KuroganeError> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let data = fs::read(path).map_err(|e| {
-            KuroganeError::StorageError(format!("Failed to read ledger file: {}", e))
-        })?;
+    const DUAL_SLOT_BYTES: usize = LEDGER_BLOCK_SIZE * 2;
 
-        let block0 = if data.len() >= LEDGER_BLOCK_SIZE {
+    fn read_bounded_slots(
+        file: &mut fs::File,
+    ) -> Result<([u8; Self::DUAL_SLOT_BYTES], usize), KuroganeError> {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| KuroganeError::StorageError(format!("Failed to seek ledger: {}", e)))?;
+        let mut buf = [0u8; Self::DUAL_SLOT_BYTES];
+        let mut total = 0usize;
+        while total < buf.len() {
+            match file.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(KuroganeError::StorageError(format!(
+                        "Failed to read ledger file: {}",
+                        e
+                    )));
+                }
+            }
+        }
+        Ok((buf, total))
+    }
+
+    /// Reads the latest valid state block from the dual-slot ledger file.
+    /// Treats a missing file as `Ok(None)`, but an existing 0-byte truncated file as `Err`.
+    pub fn read_latest_state(path: &Path) -> Result<Option<LedgerBlock>, KuroganeError> {
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(KuroganeError::StorageError(format!(
+                    "Failed to open ledger file: {}",
+                    e
+                )));
+            }
+        };
+
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+        let (data, len) = Self::read_bounded_slots(&mut file)?;
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+
+        if len == 0 {
+            return Err(KuroganeError::StorageError(
+                "Ledger file is truncated (0 bytes)".into(),
+            ));
+        }
+
+        let block0 = if len >= LEDGER_BLOCK_SIZE {
             LedgerBlock::from_bytes(&data[0..LEDGER_BLOCK_SIZE]).ok()
         } else {
             None
         };
 
-        let block1 = if data.len() >= LEDGER_BLOCK_SIZE * 2 {
-            LedgerBlock::from_bytes(&data[LEDGER_BLOCK_SIZE..LEDGER_BLOCK_SIZE * 2]).ok()
+        let block1 = if len >= Self::DUAL_SLOT_BYTES {
+            LedgerBlock::from_bytes(&data[LEDGER_BLOCK_SIZE..Self::DUAL_SLOT_BYTES]).ok()
         } else {
             None
         };
@@ -167,37 +228,56 @@ impl StorageStateLedger {
             }
             (Some(b0), None) => Ok(Some(b0)),
             (None, Some(b1)) => Ok(Some(b1)),
-            (None, None) => {
-                if data.is_empty() {
-                    Ok(None)
-                } else {
-                    Err(KuroganeError::StorageError(
-                        "All ledger blocks are corrupted or torn".into(),
-                    ))
-                }
-            }
+            (None, None) => Err(KuroganeError::StorageError(
+                "All ledger blocks are corrupted or torn".into(),
+            )),
         }
     }
 
-    /// Atomically writes a new state payload into the alternate slot and flushes.
-    /// Guarantees that a power cut mid-write leaves the previous slot intact.
-    /// Refuses to overwrite a ledger when all existing blocks are corrupted.
+    /// Atomically writes a new state payload into the alternate slot under `flock(LOCK_EX)` and `O_DSYNC`.
+    /// Refuses to overwrite a truncated (0-byte pre-existing) or fully corrupted ledger.
     pub fn write_state(path: &Path, payload: &[u8]) -> Result<u64, KuroganeError> {
-        let existed = path.exists();
-        let (current_seq, target_slot) = if existed {
-            let data = fs::read(path).map_err(|e| {
-                KuroganeError::StorageError(format!("Failed to read ledger file: {}", e))
-            })?;
-            if data.is_empty() {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    KuroganeError::StorageError(format!("Failed to create ledger dir: {}", e))
+                })?;
+            }
+        }
+
+        let existed = fs::symlink_metadata(path).is_ok();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_DSYNC | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| KuroganeError::StorageError(format!("Failed to open ledger: {}", e)))?;
+
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(KuroganeError::StorageError(
+                "Failed to acquire exclusive flock on ledger".into(),
+            ));
+        }
+
+        let res = (|| -> Result<u64, KuroganeError> {
+            let (data, len) = Self::read_bounded_slots(&mut file)?;
+            let (current_seq, target_slot) = if len == 0 {
+                if existed {
+                    return Err(KuroganeError::StorageError(
+                        "Refusing to overwrite truncated (0-byte) ledger file".into(),
+                    ));
+                }
                 (0, 0)
             } else {
-                let b0 = if data.len() >= LEDGER_BLOCK_SIZE {
+                let b0 = if len >= LEDGER_BLOCK_SIZE {
                     LedgerBlock::from_bytes(&data[0..LEDGER_BLOCK_SIZE]).ok()
                 } else {
                     None
                 };
-                let b1 = if data.len() >= LEDGER_BLOCK_SIZE * 2 {
-                    LedgerBlock::from_bytes(&data[LEDGER_BLOCK_SIZE..LEDGER_BLOCK_SIZE * 2]).ok()
+                let b1 = if len >= Self::DUAL_SLOT_BYTES {
+                    LedgerBlock::from_bytes(&data[LEDGER_BLOCK_SIZE..Self::DUAL_SLOT_BYTES]).ok()
                 } else {
                     None
                 };
@@ -218,67 +298,49 @@ impl StorageStateLedger {
                         ));
                     }
                 }
-            }
-        } else {
-            (0, 0)
-        };
+            };
 
-        let next_seq = current_seq
-            .checked_add(1)
-            .ok_or_else(|| KuroganeError::StorageError("Ledger sequence number overflow".into()))?;
-        let new_block = LedgerBlock::new(next_seq, payload)?;
+            let next_seq = current_seq.checked_add(1).ok_or_else(|| {
+                KuroganeError::StorageError("Ledger sequence number overflow".into())
+            })?;
+            let new_block = LedgerBlock::new(next_seq, payload)?;
 
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    KuroganeError::StorageError(format!("Failed to create ledger dir: {}", e))
+            let offset = (target_slot * LEDGER_BLOCK_SIZE) as u64;
+            file.seek(SeekFrom::Start(offset)).map_err(|e| {
+                KuroganeError::StorageError(format!("Failed to seek ledger: {}", e))
+            })?;
+            file.write_all(new_block.as_bytes()).map_err(|e| {
+                KuroganeError::StorageError(format!("Failed to write ledger block: {}", e))
+            })?;
+            file.sync_data().map_err(|e| {
+                KuroganeError::StorageError(format!("Failed to sync ledger data: {}", e))
+            })?;
+
+            // Ensure directory entry creation is durable across power loss.
+            if !existed {
+                let dir_path = match path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => Path::new("."),
+                };
+                let dir = fs::File::open(dir_path).map_err(|e| {
+                    KuroganeError::StorageError(format!(
+                        "Failed to open ledger parent directory: {}",
+                        e
+                    ))
+                })?;
+                dir.sync_all().map_err(|e| {
+                    KuroganeError::StorageError(format!(
+                        "Failed to fsync ledger parent directory: {}",
+                        e
+                    ))
                 })?;
             }
-        }
 
-        use std::fs::OpenOptions;
-        use std::io::{Seek, SeekFrom, Write};
+            Ok(next_seq)
+        })();
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| KuroganeError::StorageError(format!("Failed to open ledger: {}", e)))?;
-
-        let offset = (target_slot * LEDGER_BLOCK_SIZE) as u64;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| KuroganeError::StorageError(format!("Failed to seek ledger: {}", e)))?;
-
-        file.write_all(new_block.as_bytes()).map_err(|e| {
-            KuroganeError::StorageError(format!("Failed to write ledger block: {}", e))
-        })?;
-
-        file.sync_data().map_err(|e| {
-            KuroganeError::StorageError(format!("Failed to sync ledger data: {}", e))
-        })?;
-
-        // Ensure directory entry creation is durable across power loss.
-        if !existed {
-            if let Some(parent) = path.parent() {
-                let dir_path = if parent.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    parent
-                };
-                if let Ok(dir) = fs::File::open(dir_path) {
-                    dir.sync_all().map_err(|e| {
-                        KuroganeError::StorageError(format!(
-                            "Failed to fsync ledger parent directory: {}",
-                            e
-                        ))
-                    })?;
-                }
-            }
-        }
-
-        Ok(next_seq)
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        res
     }
 }
 
@@ -368,20 +430,72 @@ impl StorageManager {
         "/dev/sdb",
     ];
 
-    /// Extracts expected verity root hash from kernel command line (/proc/cmdline)
+    /// Extracts expected verity root hash from kernel command line (/proc/cmdline).
+    /// Checks canonical `kurogane.verity_root=` first, then legacy `kurogane.verity=`.
     pub fn get_kernel_verity_hash() -> Option<String> {
         if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
-            for arg in cmdline.split_whitespace() {
-                if let Some(stripped) = arg.strip_prefix("kurogane.verity=") {
-                    return Some(stripped.trim().to_string());
-                }
-            }
+            return crate::parse_cmdline_value(&cmdline, "kurogane.verity_root")
+                .or_else(|| crate::parse_cmdline_value(&cmdline, "kurogane.verity"))
+                .map(|s| s.to_string());
         }
         None
     }
 
+    /// Extracts optional `kurogane.verity_hash_offset=<bytes>` from kernel command line.
+    pub fn get_kernel_verity_hash_offset(cmdline: &str) -> Option<u64> {
+        crate::parse_cmdline_value(cmdline, "kurogane.verity_hash_offset")
+            .and_then(|s| s.parse::<u64>().ok())
+    }
+
+    /// Classifies an `fsck.ext4` exit code using POSIX/e2fsck bitmask semantics.
+    pub fn classify_fsck_exit_code(code: i32) -> Result<bool, KuroganeError> {
+        if code < 0 {
+            return Err(KuroganeError::HardwareError("fsck terminated by signal"));
+        }
+        if code == 0 {
+            return Ok(false);
+        }
+        if (code & 128) != 0 {
+            return Err(KuroganeError::HardwareError(
+                "fsck shared library error (bit 128)",
+            ));
+        }
+        if (code & 32) != 0 {
+            return Err(KuroganeError::HardwareError(
+                "fsck canceled by user request (bit 32)",
+            ));
+        }
+        if (code & 16) != 0 {
+            return Err(KuroganeError::HardwareError(
+                "fsck usage or syntax error (bit 16)",
+            ));
+        }
+        if (code & 8) != 0 {
+            return Err(KuroganeError::HardwareError(
+                "fsck operational error (bit 8)",
+            ));
+        }
+        if (code & 4) != 0 {
+            return Err(KuroganeError::VfsMountError(
+                "Persistent storage has uncorrected ext4 errors (bit 4)",
+                nix::errno::Errno::EIO,
+            ));
+        }
+        if (code & 2) != 0 {
+            return Err(KuroganeError::TeardownError(
+                "fsck requested system reboot (bit 2)",
+            ));
+        }
+        if (code & 1) != 0 {
+            return Ok(true);
+        }
+        Err(KuroganeError::HardwareError("Unknown fsck exit bitmask"))
+    }
+
     /// Verifies that a cartridge block device or image matches the expected SHA-256 verity hash.
-    /// Fails closed if `root_hash` is empty or `veritysetup` is unavailable.
+    /// Passes all configured `VerityConfig` parameters (`--data-block-size`, `--hash-block-size`,
+    /// `--data-blocks`, `--salt`, `--hash-offset`). Fails closed if `root_hash` is empty or
+    /// `veritysetup` is unavailable.
     pub fn verify_cartridge_verity(config: &VerityConfig) -> Result<(), KuroganeError> {
         if config.root_hash.trim().is_empty() {
             return Err(KuroganeError::VerityVerificationError(
@@ -403,18 +517,29 @@ impl StorageManager {
             "veritysetup"
         };
 
-        let status = Command::new(veritysetup_bin)
-            .arg("verify")
+        let mut cmd = Command::new(veritysetup_bin);
+        cmd.arg("verify")
             .arg(&config.data_device)
             .arg(&config.hash_device)
             .arg(&config.root_hash)
-            .status()
-            .map_err(|e| {
-                KuroganeError::VerityVerificationError(format!(
-                    "veritysetup unavailable (fail-closed): {}",
-                    e
-                ))
-            })?;
+            .arg(format!("--data-block-size={}", config.data_block_size))
+            .arg(format!("--hash-block-size={}", config.hash_block_size));
+        if config.data_blocks > 0 {
+            cmd.arg(format!("--data-blocks={}", config.data_blocks));
+        }
+        if !config.salt.trim().is_empty() {
+            cmd.arg(format!("--salt={}", config.salt.trim()));
+        }
+        if let Some(offset) = config.hash_offset {
+            cmd.arg(format!("--hash-offset={}", offset));
+        }
+
+        let status = cmd.status().map_err(|e| {
+            KuroganeError::VerityVerificationError(format!(
+                "veritysetup unavailable (fail-closed): {}",
+                e
+            ))
+        })?;
 
         if status.success() {
             println!(
@@ -430,9 +555,88 @@ impl StorageManager {
         }
     }
 
-    /// Scans the system for a persistent storage partition or block device.
+    /// Reads ext4 superblock volume label (`s_volume_name`) directly from a block device (no udevd).
+    fn read_ext4_label(dev_path: &Path) -> Option<String> {
+        let mut f = fs::File::open(dev_path).ok()?;
+        let mut sb = [0u8; 136];
+        f.seek(SeekFrom::Start(1024)).ok()?;
+        f.read_exact(&mut sb).ok()?;
+        // ext4 magic 0xEF53 at superblock offset 0x38 (56)
+        if u16::from_le_bytes([sb[56], sb[57]]) != 0xEF53 {
+            return None;
+        }
+        let label_bytes = &sb[120..136];
+        let nul = label_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(label_bytes.len());
+        let label = std::str::from_utf8(&label_bytes[..nul]).ok()?.trim();
+        if label.is_empty() {
+            None
+        } else {
+            Some(label.to_string())
+        }
+    }
+
+    /// `udev`-free partition discovery scanning `/sys/block/<disk>/<part>/uevent` for `PARTNAME`
+    /// and ext4 superblock volume label on `/dev/<part>`.
+    fn detect_from_sysfs() -> Option<PathBuf> {
+        let sys_block = Path::new("/sys/block");
+        let disks = fs::read_dir(sys_block).ok()?;
+        for disk_entry in disks.flatten() {
+            let disk_path = disk_entry.path();
+            let disk_name = disk_entry.file_name().to_string_lossy().to_string();
+            let sub_entries = match fs::read_dir(&disk_path) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for sub in sub_entries.flatten() {
+                let sub_name = sub.file_name().to_string_lossy().to_string();
+                if !sub_name.starts_with(&disk_name) {
+                    continue;
+                }
+                let uevent_path = sub.path().join("uevent");
+                let dev_path = PathBuf::from(format!("/dev/{}", sub_name));
+                if !dev_path.exists() {
+                    continue;
+                }
+                if let Ok(uevent) = fs::read_to_string(&uevent_path) {
+                    for line in uevent.lines() {
+                        if let Some(partname) = line.strip_prefix("PARTNAME=") {
+                            if partname == "CARTDATA" || partname == "KUROGANEDATA" {
+                                return Some(dev_path);
+                            }
+                        }
+                    }
+                }
+                if let Some(label) = Self::read_ext4_label(&dev_path) {
+                    if label == "CARTDATA" || label == "KUROGANEDATA" {
+                        return Some(dev_path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Scans the system for a persistent storage partition or block device (works without `udevd`).
     pub fn detect_persistent_device() -> Option<PathBuf> {
-        for candidate in Self::PERSISTENT_CANDIDATES {
+        // 1. Check udev symlinks if present
+        for candidate in [
+            "/dev/disk/by-partlabel/CARTDATA",
+            "/dev/disk/by-label/CARTDATA",
+        ] {
+            let path = Path::new(candidate);
+            if path.exists() {
+                return Some(path.to_path_buf());
+            }
+        }
+        // 2. Native udev-free sysfs PARTNAME + ext4 superblock label probing
+        if let Some(dev) = Self::detect_from_sysfs() {
+            return Some(dev);
+        }
+        // 3. Secondary block device fallback
+        for candidate in ["/dev/vdb", "/dev/sdb"] {
             let path = Path::new(candidate);
             if path.exists() {
                 return Some(path.to_path_buf());
@@ -465,28 +669,11 @@ impl StorageManager {
                 Ok(Some(status)) => {
                     let elapsed = start.elapsed();
                     let code = status.code().unwrap_or(-1);
-                    return match code {
-                        0 => Ok(elapsed),
-                        1 => {
-                            println!("\x1b[1;32m[storage]\x1b[0m Journal replayed successfully.");
-                            Ok(elapsed)
-                        }
-                        2 => {
-                            eprintln!("\x1b[1;31m[CRITICAL]\x1b[0m fsck requested system reboot.");
-                            Err(KuroganeError::TeardownError("fsck requested system reboot"))
-                        }
-                        4 | 8 | 16 | 32 => {
-                            eprintln!(
-                                "\x1b[1;31m[CRITICAL]\x1b[0m Unrecoverable ext4 corruption detected (exit code: {}). Refusing to mount.",
-                                code
-                            );
-                            Err(KuroganeError::VfsMountError(
-                                "Persistent storage failed integrity check; mount aborted to prevent silent corruption",
-                                nix::errno::Errno::EIO,
-                            ))
-                        }
-                        _ => Err(KuroganeError::HardwareError("Unknown fsck exit code")),
-                    };
+                    let corrected = Self::classify_fsck_exit_code(code)?;
+                    if corrected {
+                        println!("\x1b[1;32m[storage]\x1b[0m Journal replayed successfully.");
+                    }
+                    return Ok(elapsed);
                 }
                 Ok(None) => {
                     if start.elapsed() > timeout {
@@ -495,7 +682,7 @@ impl StorageManager {
                         eprintln!("\x1b[1;31m[CRITICAL]\x1b[0m fsck timed out after 2 seconds.");
                         return Err(KuroganeError::HardwareError("fsck replay timed out"));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    crate::timer::MonotonicTimer::sleep(Duration::from_millis(10));
                 }
                 Err(_) => {
                     return Err(KuroganeError::HardwareError("Failed to poll fsck status"));
@@ -516,7 +703,8 @@ impl StorageManager {
             duration.as_secs_f64() * 1000.0
         );
 
-        let mount_flags = MsFlags::MS_NOATIME | MsFlags::MS_NODEV | MsFlags::MS_NOSUID;
+        let mount_flags =
+            MsFlags::MS_NOATIME | MsFlags::MS_NODEV | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC;
         // Enhanced mount options for power-loss consistency:
         let mount_options = "data=journal,journal_checksum,barrier=1,errors=remount-ro";
 
@@ -546,10 +734,22 @@ impl StorageManager {
             KuroganeError::VfsMountError("Failed to mount persistent /data with data=journal", e)
         })?;
 
-        // Verify write access
+        // Fail closed if persistent /data mounted read-only (e.g. errors=remount-ro or RO media).
         let probe_file = target.join(".journal_probe");
-        if fs::write(&probe_file, b"OK").is_ok() {
-            let _ = fs::remove_file(probe_file);
+        let probe_res = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DSYNC)
+            .open(&probe_file)
+            .and_then(|mut f| f.write_all(b"OK"))
+            .and_then(|_| fs::remove_file(&probe_file));
+        if let Err(e) = probe_res {
+            let _ = umount2(target, MntFlags::MNT_DETACH);
+            return Err(KuroganeError::StorageError(format!(
+                "Persistent volume failed read-write probe: {}",
+                e
+            )));
         }
 
         // Ensure unprivileged user (UID 1000:1000) owns /data and required XDG directories
@@ -565,7 +765,7 @@ impl StorageManager {
     /// Mounts a bounded ephemeral tmpfs on `/data` when no persistent partition is present.
     pub fn mount_ephemeral(target: &Path, quota: &str) -> Result<(), KuroganeError> {
         let _ = fs::create_dir_all(target);
-        let mount_flags = MsFlags::MS_NODEV | MsFlags::MS_NOSUID;
+        let mount_flags = MsFlags::MS_NODEV | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC;
         let opts = format!("size={},mode=0755", quota);
 
         mount(
@@ -586,52 +786,68 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Ensures /data and initial XDG user directories are owned by UID/GID 1000:1000 with minimal permissions.
+    /// Ensures `/data` and initial XDG user directories are owned by UID/GID 1000:1000
+    /// without ever following symlinks (`O_NOFOLLOW` + `fchown`/`fchmod` / `lchown`).
     fn init_data_permissions(target: &Path) {
-        if let Ok(c_target) = std::ffi::CString::new(target.to_string_lossy().as_bytes()) {
-            unsafe {
-                libc::chown(c_target.as_ptr(), 1000, 1000);
-                libc::chmod(c_target.as_ptr(), 0o750);
-            }
-        }
-        for sub in &[".config", ".cache", ".local", ".local/share"] {
-            let sub_path = target.join(sub);
-            let _ = fs::create_dir_all(&sub_path);
-            if let Ok(c_sub) = std::ffi::CString::new(sub_path.to_string_lossy().as_bytes()) {
+        let set_dir_owner_mode = |path: &Path, mode: libc::mode_t| {
+            if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
                 unsafe {
-                    libc::chown(c_sub.as_ptr(), 1000, 1000);
-                    libc::chmod(c_sub.as_ptr(), 0o700);
+                    let fd = libc::open(
+                        c_path.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    );
+                    if fd >= 0 {
+                        libc::fchown(fd, 1000, 1000);
+                        libc::fchmod(fd, mode);
+                        libc::close(fd);
+                    }
                 }
             }
+        };
+
+        set_dir_owner_mode(target, 0o750);
+        for sub in &[".config", ".cache", ".local", ".local/share"] {
+            let sub_path = target.join(sub);
+            if fs::symlink_metadata(&sub_path).is_err() {
+                let _ = fs::create_dir(&sub_path);
+            }
+            set_dir_owner_mode(&sub_path, 0o700);
         }
         let bashrc_target = target.join(".bashrc");
-        if !bashrc_target.exists() && Path::new("/etc/skel/.bashrc").exists() {
-            let _ = fs::copy("/etc/skel/.bashrc", &bashrc_target);
-            if let Ok(c_b) = std::ffi::CString::new(bashrc_target.to_string_lossy().as_bytes()) {
-                unsafe {
-                    libc::chown(c_b.as_ptr(), 1000, 1000);
-                    libc::chmod(c_b.as_ptr(), 0o644);
+        let skel_bashrc = Path::new("/etc/skel/.bashrc");
+        if fs::symlink_metadata(&bashrc_target).is_err() && skel_bashrc.exists() {
+            if let Ok(content) = fs::read(skel_bashrc) {
+                if let Ok(mut f) = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .mode(0o644)
+                    .open(&bashrc_target)
+                {
+                    if f.write_all(&content).is_ok() {
+                        unsafe {
+                            libc::fchown(f.as_raw_fd(), 1000, 1000);
+                            libc::fchmod(f.as_raw_fd(), 0o644);
+                        }
+                    }
                 }
             }
         }
     }
 
     /// Self-healing fallback: quarantines corrupted persistent volume and engages clean ephemeral overlay.
-    pub fn quarantine_and_mount_ephemeral(
+    /// Fails loudly if mounting the recovery tmpfs fails (never masks failure with a fake `Ok(())`).
+    pub fn quarantine_and_mount_ephemeral_with_quota(
         target: &Path,
         failed_dev: &Path,
         reason: &KuroganeError,
+        quota: &str,
     ) -> Result<(), KuroganeError> {
         eprintln!(
-            "\x1b[1;31m[CRITICAL]\x1b[0m Quarantining corrupted device {:?}: {:?}. Engaging volatile recovery tmpfs.",
-            failed_dev, reason
+            "\x1b[1;31m[CRITICAL]\x1b[0m Quarantining corrupted device {:?}: {:?}. Engaging volatile recovery tmpfs (quota: {}).",
+            failed_dev, reason, quota
         );
-        if let Err(e) = Self::mount_ephemeral(target, "256M") {
-            eprintln!(
-                "[storage] [WARN] Could not mount tmpfs on {:?} ({:?}). Proceeding with directory fallback.",
-                target, e
-            );
-        }
+        Self::mount_ephemeral(target, quota)?;
 
         let notice_file = target.join(".quarantined_corruption");
         let content = format!(
@@ -642,29 +858,108 @@ impl StorageManager {
             failed_dev.display(),
             reason
         );
-        let _ = fs::write(&notice_file, content);
-
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o644)
+            .open(&notice_file)
+            .map_err(|e| {
+                KuroganeError::StorageError(format!("Failed to create quarantine report: {}", e))
+            })?;
+        f.write_all(content.as_bytes()).map_err(|e| {
+            KuroganeError::StorageError(format!("Failed to write quarantine report: {}", e))
+        })?;
         Ok(())
+    }
+
+    /// Self-healing fallback using default 256M quota.
+    pub fn quarantine_and_mount_ephemeral(
+        target: &Path,
+        failed_dev: &Path,
+        reason: &KuroganeError,
+    ) -> Result<(), KuroganeError> {
+        Self::quarantine_and_mount_ephemeral_with_quota(target, failed_dev, reason, "256M")
+    }
+
+    /// Mounts `/data` honoring explicit storage mode (`ephemeral|persistent|host-access|auto`) and `quota`.
+    pub fn mount_storage_with_config(
+        mode: &str,
+        quota: &str,
+    ) -> Result<StorageMode, KuroganeError> {
+        let target = Path::new("/data");
+        let effective_quota = if quota.trim().is_empty() {
+            "256M"
+        } else {
+            quota.trim()
+        };
+
+        match mode.trim() {
+            "ephemeral" => {
+                Self::mount_ephemeral(target, effective_quota)?;
+                Ok(StorageMode::Ephemeral)
+            }
+            "host-access" => Err(KuroganeError::StorageError(
+                "storage.mode='host-access' requires explicit 9p/virtiofs mount configuration (unsupported in PID 1 boot)"
+                    .into(),
+            )),
+            "persistent" => {
+                if let Some(dev) = Self::detect_persistent_device() {
+                    match Self::mount_persistent(&dev, target) {
+                        Ok(_) => Ok(StorageMode::Persistent(dev)),
+                        Err(e) => {
+                            eprintln!(
+                                "[storage] [WARN] Persistent mount failed ({:?}). Engaging self-healing quarantine.",
+                                e
+                            );
+                            Self::quarantine_and_mount_ephemeral_with_quota(
+                                target,
+                                &dev,
+                                &e,
+                                effective_quota,
+                            )?;
+                            Ok(StorageMode::Ephemeral)
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "[storage] [WARN] Persistent storage requested but no CARTDATA device found; falling back to ephemeral ({}).",
+                        effective_quota
+                    );
+                    Self::mount_ephemeral(target, effective_quota)?;
+                    Ok(StorageMode::Ephemeral)
+                }
+            }
+            _ => {
+                if let Some(dev) = Self::detect_persistent_device() {
+                    match Self::mount_persistent(&dev, target) {
+                        Ok(_) => return Ok(StorageMode::Persistent(dev)),
+                        Err(e) => {
+                            eprintln!(
+                                "[storage] [WARN] Persistent mount failed ({:?}). Engaging self-healing quarantine.",
+                                e
+                            );
+                            Self::quarantine_and_mount_ephemeral_with_quota(
+                                target,
+                                &dev,
+                                &e,
+                                effective_quota,
+                            )?;
+                            return Ok(StorageMode::Ephemeral);
+                        }
+                    }
+                }
+                Self::mount_ephemeral(target, effective_quota)?;
+                Ok(StorageMode::Ephemeral)
+            }
+        }
     }
 
     /// Primary entry point: automatically mounts persistent storage or falls back to ephemeral.
     /// Employs bounded self-healing on corrupted partitions.
     pub fn mount_storage() -> Result<StorageMode, KuroganeError> {
-        let target = Path::new("/data");
-
-        if let Some(dev) = Self::detect_persistent_device() {
-            match Self::mount_persistent(&dev, target) {
-                Ok(_) => return Ok(StorageMode::Persistent(dev)),
-                Err(e) => {
-                    eprintln!("[storage] [WARN] Persistent mount failed ({:?}). Engaging self-healing quarantine.", e);
-                    Self::quarantine_and_mount_ephemeral(target, &dev, &e)?;
-                    return Ok(StorageMode::Ephemeral);
-                }
-            }
-        }
-
-        Self::mount_ephemeral(target, "256M")?;
-        Ok(StorageMode::Ephemeral)
+        Self::mount_storage_with_config("auto", "256M")
     }
 
     /// Atomic hardware synchronization: issues in-kernel `syncfs` on `/data`.
@@ -691,12 +986,14 @@ impl StorageManager {
     }
 
     /// Unmounts `/data` cleanly during deterministic teardown.
-    pub fn unmount_data_volume(target: &Path) -> Result<(), KuroganeError> {
+    /// Returns `Ok(true)` if cleanly unmounted (or not mounted), `Ok(false)` if `MNT_DETACH` fallback was needed.
+    pub fn unmount_data_volume(target: &Path) -> Result<bool, KuroganeError> {
+        let mut clean = true;
         if target.exists() {
             Self::sync_data_volume(target)?;
             if let Err(e) = umount2(target, MntFlags::empty()) {
                 if e != nix::errno::Errno::EINVAL {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    crate::timer::MonotonicTimer::sleep(Duration::from_millis(10));
                     if let Err(e2) = umount2(target, MntFlags::empty()) {
                         if e2 != nix::errno::Errno::EINVAL {
                             eprintln!(
@@ -705,6 +1002,7 @@ impl StorageManager {
                                 e2
                             );
                             let _ = umount2(target, MntFlags::MNT_DETACH);
+                            clean = false;
                         }
                     }
                 }
@@ -713,7 +1011,7 @@ impl StorageManager {
                 libc::sync();
             }
         }
-        Ok(())
+        Ok(clean)
     }
 }
 
@@ -868,5 +1166,45 @@ mod tests {
         // Active slot B rolling back to A
         let status_rollback_b = SlotManager::parse_cmdline_slot("kurogane.slot=B kurogane.tries=0");
         assert_eq!(SlotManager::resolve_slot(&status_rollback_b), Slot::A);
+    }
+
+    #[test]
+    fn test_fsck_bitmask_exit_codes() {
+        assert_eq!(StorageManager::classify_fsck_exit_code(0), Ok(false));
+        assert_eq!(StorageManager::classify_fsck_exit_code(1), Ok(true));
+        for err_code in [2, 3, 4, 5, 6, 8, 16, 32, 128, 129, -1] {
+            assert!(
+                StorageManager::classify_fsck_exit_code(err_code).is_err(),
+                "fsck exit bitmask {} must be rejected",
+                err_code
+            );
+        }
+    }
+
+    #[test]
+    fn test_ledger_rejects_seq_zero_tail_tamper_and_zero_byte_truncation() {
+        assert!(LedgerBlock::new(0, b"nope").is_err());
+
+        let block = LedgerBlock::new(1, b"hi").unwrap();
+        let mut bytes = *block.as_bytes();
+        // Flip trailing padding byte outside payload_len
+        bytes[LEDGER_BLOCK_SIZE - 1] ^= 0x01;
+        assert!(
+            LedgerBlock::from_bytes(&bytes).is_err(),
+            "Checksum must cover full block 0..4092 including trailing bytes"
+        );
+
+        let tmp = format!("/tmp/test_ledger_trunc_{}.bin", std::process::id());
+        let path = Path::new(&tmp);
+        fs::write(path, b"").unwrap();
+        assert!(
+            StorageStateLedger::read_latest_state(path).is_err(),
+            "Existing 0-byte truncated ledger must return Err"
+        );
+        assert!(
+            StorageStateLedger::write_state(path, b"new").is_err(),
+            "Refuse to overwrite truncated 0-byte ledger"
+        );
+        let _ = fs::remove_file(path);
     }
 }

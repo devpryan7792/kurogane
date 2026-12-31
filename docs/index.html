@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Kurogane (黒鉄) — Static Rust Micro-Supervisor & Immutable Appliance Engine</title>
+  <title>Kurogane (黒鉄) — Rust Micro-Supervisor & Immutable Appliance Engine</title>
   
   <!-- SEO & OpenGraph Metadata -->
-  <meta name="description" content="A static Rust micro-supervisor and immutable appliance engine for Linux. Compiles desktop and kiosk workloads into read-only EROFS appliances with sub-2s cold boot, zero-allocation pre-exec sandboxing, and decoupled Wayland mediation.">
+  <meta name="description" content="A Rust micro-supervisor and immutable appliance engine for Linux. Compiles desktop and kiosk workloads into read-only EROFS appliances with pre-exec sandboxing and decoupled Wayland mediation.">
   <meta name="keywords" content="Rust, Linux, EROFS, Micro-Supervisor, Wayland, Kiosk, Immutable Linux, Landlock, Seccomp, init, QEMU">
   <meta name="author" content="devpryan7792">
   <meta property="og:title" content="Kurogane (黒鉄) — Immutable Linux Appliance Engine">
-  <meta property="og:description" content="Sub-2s cold boot, 453 KB static Rust micro-supervisor, and immutable EROFS appliances.">
-  <meta property="og:image" content="assets/demo_chromium.png">
+  <meta property="og:description" content="Immutable EROFS appliances powered by a 538.7 KiB Rust micro-supervisor (glibc on GNU hosts; musl target required for static/Alpine builds).">
+  <meta property="og:image" content="https://devpryan7792.github.io/kurogane/assets/demo_chromium.png">
   <meta property="og:type" content="website">
 
   <!-- Typography: Space Grotesk & JetBrains Mono -->
@@ -52,7 +52,7 @@
       <div class="nav-actions">
         <div class="badge-status">
           <span class="badge-pulse"></span>
-          <span>v2.0 LOCKED</span>
+          <span>ALPHA // ARCH-GLIBC</span>
         </div>
 
         <button id="btn-audio-toggle" class="btn-icon" title="Toggle Synthesizer Sound" aria-label="Toggle Sound">
@@ -76,36 +76,36 @@
     <div class="container hero-grid">
       <div class="hero-content">
         <div class="hero-tag">
-          <span>⚡ STATIC RUST PID 1 // IMMUTABLE EROFS // SUB-2S COLD BOOT</span>
+          <span>RUST PID 1 // IMMUTABLE EROFS // EXPERIMENTAL APPLIANCE ENGINE</span>
         </div>
 
         <h1 class="hero-title">
-          Immutable Linux Appliances at Microsecond Speed
+          Immutable Linux Appliances with a Rust Micro-Supervisor
         </h1>
 
         <p class="hero-subtitle">
           Compiles desktop, kiosk, and embedded workloads into read-only <strong>EROFS</strong> appliances. 
-          Replaces systemd service trees, /etc drift, and background daemons with a stripped 
-          <strong>453 KB Rust micro-supervisor</strong> and zero-allocation pre-exec sandboxing.
+          Replaces systemd service trees and mutable /etc drift with a stripped 
+          <strong>538.7 KiB Rust micro-supervisor</strong> (dynamic <code>glibc</code> on GNU hosts; static builds require <code>x86_64-unknown-linux-musl</code>) and pre-exec Landlock/Seccomp sandboxing.
         </p>
 
         <!-- Micro-Specs -->
         <div class="hero-specs">
           <div class="spec-card">
-            <span class="spec-val">453 KB</span>
-            <span class="spec-label">Static Rust PID 1</span>
+            <span class="spec-val">538.7 KiB</span>
+            <span class="spec-label">Rust PID 1 (glibc)</span>
           </div>
           <div class="spec-card">
-            <span class="spec-val amber">2.14s</span>
-            <span class="spec-label">Cold Boot Latency</span>
+            <span class="spec-val amber">4.29s</span>
+            <span class="spec-label">Mousepad Alpine*</span>
           </div>
           <div class="spec-card">
-            <span class="spec-val">57.6 MB</span>
-            <span class="spec-label">Idle RAM (Alpine)</span>
+            <span class="spec-val">57.6 MiB</span>
+            <span class="spec-label">Idle RAM (Alpine*)</span>
           </div>
           <div class="spec-card">
-            <span class="spec-val amber">0-Alloc</span>
-            <span class="spec-label">Pre-Exec LSM</span>
+            <span class="spec-val amber">Pre-Exec</span>
+            <span class="spec-label">Landlock + Seccomp</span>
           </div>
         </div>
 
@@ -173,11 +173,10 @@
   <section id="simulator" class="section">
     <div class="container">
       <div class="section-header">
-        <span class="section-tag">// REAL-TIME HARDWARE VERIFICATION</span>
-        <h2 class="section-title">The Cold Boot Race: 2.14s to Fullscreen Wayland</h2>
+        <span class="section-tag">// ILLUSTRATIVE BOOT COMPARISON (ANIMATED AT 7× SPEED)</span>
+        <h2 class="section-title">Illustrative Cold Boot Timeline</h2>
         <p class="section-desc">
-          Compare Kurogane's zero-dependency Rust micro-supervisor against traditional general-purpose Linux distributions. 
-          All metrics recorded under QEMU KVM with hardware GPU virtio-gpu acceleration.
+          Animated comparison based on representative QEMU KVM captures from <code>BENCHMARKS.md</code> (Arch Foot/Chromium) and prior Alpine Mousepad capture, contrasted against an illustrative general-purpose distro baseline.
         </p>
       </div>
 
@@ -200,10 +199,10 @@
           <div class="lane">
             <div class="lane-header">
               <div class="lane-label">
-                <span>Kurogane OS (Alpine Runtime + musl)</span>
-                <span class="lane-pill kurogane-fast">SUB-2.2S S-TIER</span>
+                <span>Kurogane OS (Alpine Mousepad, musl target required)</span>
+                <span class="lane-pill kurogane-fast">4.29S PRIOR CAPTURE</span>
               </div>
-              <div id="timer-alpine" class="lane-timer">2.14s</div>
+              <div id="timer-alpine" class="lane-timer">4.29s</div>
             </div>
             <div class="track-container">
               <div id="progress-alpine" class="track-progress lane-alpine" style="width: 100%;"></div>
@@ -214,7 +213,7 @@
           <div class="lane">
             <div class="lane-header">
               <div class="lane-label">
-                <span>Kurogane OS (Arch Runtime + Chromium / Foot)</span>
+                <span>Kurogane OS (Arch Runtime + Chromium Kiosk)</span>
                 <span class="lane-pill kurogane-mid">5.63S GLIBC</span>
               </div>
               <div id="timer-arch" class="lane-timer">5.63s</div>
@@ -228,10 +227,10 @@
           <div class="lane">
             <div class="lane-header">
               <div class="lane-label">
-                <span>Traditional Linux Distro (Systemd + D-Bus + Polkit + X11/GNOME)</span>
-                <span class="lane-pill distro-slow">24.50S BLOAT</span>
+                <span>Illustrative Desktop Distro Baseline (unverified estimate)</span>
+                <span class="lane-pill distro-slow">~18.4S EST.</span>
               </div>
-              <div id="timer-ubuntu" class="lane-timer">24.50s</div>
+              <div id="timer-ubuntu" class="lane-timer">18.40s</div>
             </div>
             <div class="track-container">
               <div id="progress-ubuntu" class="track-progress lane-ubuntu" style="width: 100%;"></div>
@@ -243,23 +242,23 @@
         <div class="phase-breakdown">
           <div id="phase-kernel" class="phase-item">
             <span class="phase-num">Phase 01</span>
-            <span class="phase-name">Kernel Decompress</span>
-            <span class="phase-val">~0.32s (Shared 6.12+)</span>
+            <span class="phase-name">Kernel &amp; EROFS Root</span>
+            <span class="phase-val">Illustrative</span>
           </div>
           <div id="phase-init" class="phase-item">
             <span class="phase-num">Phase 02</span>
             <span class="phase-name">kurogane-init PID 1</span>
-            <span class="phase-val">0.003s (453 KB epoll)</span>
+            <span class="phase-val">538.7 KiB (glibc)</span>
           </div>
           <div id="phase-wayland" class="phase-item">
             <span class="phase-num">Phase 03</span>
             <span class="phase-name">seatd Arbitration</span>
-            <span class="phase-val">0.051s (Zero D-Bus)</span>
+            <span class="phase-val">kurogane (UID 1000)</span>
           </div>
           <div id="phase-app" class="phase-item">
             <span class="phase-num">Phase 04</span>
-            <span class="phase-name">Wayland Cage Surface</span>
-            <span class="phase-val">0.040s (Atomic Mode)</span>
+            <span class="phase-name">Wayland Compositor</span>
+            <span class="phase-val">cage / labwc / sway</span>
           </div>
         </div>
       </div>
@@ -289,7 +288,7 @@
             </div>
             <div class="bench-stat-row">
               <span class="bench-stat-label">Cold Boot Latency</span>
-              <span class="bench-stat-num highlight">2.14s</span>
+              <span class="bench-stat-num highlight">4.29s</span>
             </div>
           </div>
         </div>
@@ -306,18 +305,18 @@
             </div>
             <div class="bench-stat-row">
               <span class="bench-stat-label">Idle RAM Consumption</span>
-              <span class="bench-stat-num">289.0 MB</span>
+              <span class="bench-stat-num">85 MiB</span>
             </div>
             <div class="mem-bar-wrapper">
-              <div class="mem-bar-fill" style="width: 28%; background: var(--accent-cyan);"></div>
+              <div class="mem-bar-fill" style="width: 9%; background: var(--accent-cyan);"></div>
             </div>
             <div class="bench-stat-row">
-              <span class="bench-stat-label">Hermetic Build Time</span>
-              <span class="bench-stat-num">48s</span>
+              <span class="bench-stat-label">Build Host</span>
+              <span class="bench-stat-num">Arch / glibc</span>
             </div>
             <div class="bench-stat-row">
               <span class="bench-stat-label">Cold Boot Latency</span>
-              <span class="bench-stat-num">4.50s</span>
+              <span class="bench-stat-num">~1.8s</span>
             </div>
           </div>
         </div>
@@ -330,18 +329,18 @@
           <div class="bench-stats">
             <div class="bench-stat-row">
               <span class="bench-stat-label">Cartridge Size</span>
-              <span class="bench-stat-num">785.0 MB</span>
+              <span class="bench-stat-num">741 MB</span>
             </div>
             <div class="bench-stat-row">
               <span class="bench-stat-label">Idle RAM Consumption</span>
-              <span class="bench-stat-num">505.0 MB</span>
+              <span class="bench-stat-num">552 MiB</span>
             </div>
             <div class="mem-bar-wrapper">
-              <div class="mem-bar-fill" style="width: 50%; background: var(--accent-amber);"></div>
+              <div class="mem-bar-fill" style="width: 27%; background: var(--accent-amber);"></div>
             </div>
             <div class="bench-stat-row">
-              <span class="bench-stat-label">Hermetic Build Time</span>
-              <span class="bench-stat-num">1m 12s</span>
+              <span class="bench-stat-label">Build Host</span>
+              <span class="bench-stat-num">Arch / glibc</span>
             </div>
             <div class="bench-stat-row">
               <span class="bench-stat-label">Cold Boot Latency</span>
@@ -372,8 +371,8 @@
           <div class="config-group">
             <span class="config-label">1. Runtime Engine</span>
             <div id="group-distro" class="btn-group">
-              <button class="selector-btn active" data-val="alpine">Alpine (musl - 44MB)</button>
-              <button class="selector-btn" data-val="arch">Arch Linux (glibc)</button>
+              <button class="selector-btn active" data-val="arch">Arch Linux (glibc, supported)</button>
+              <button class="selector-btn" data-val="alpine">Alpine (musl, planned)</button>
             </div>
           </div>
 
@@ -444,7 +443,7 @@
           <div class="cli-actions-box">
             <div class="cli-row">
               <span style="color: var(--text-dim);">$</span>
-              <span id="studio-cli-cmd" style="color: var(--accent-cyan); overflow-x: auto;">./kurogane build recipes/foot-alpine.yaml</span>
+              <span id="studio-cli-cmd" style="color: var(--accent-cyan); overflow-x: auto;">./kurogane build recipes/terminal-foot.yaml</span>
               <button class="btn-copy btn-copy-action" data-target="#studio-cli-cmd" title="Copy CLI Command">
                 <svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                   <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
@@ -462,11 +461,10 @@
   <section id="terminal" class="section">
     <div class="container">
       <div class="section-header">
-        <span class="section-tag">// SYSTEM LOG REPLAY & VERIFICATION</span>
-        <h2 class="section-title">Live QEMU Boot & Verification Terminal</h2>
+        <span class="section-tag">// SIMULATED DEMO CONSOLE</span>
+        <h2 class="section-title">Illustrative Boot &amp; Verification Log Replay</h2>
         <p class="section-desc">
-          Inspect real execution journals captured from physical QEMU boot runs. 
-          See how kurogane-init handles epoll event routing, seatd DRM mediation, and zero-allocation sandboxing.
+          Static, simulated walkthrough of kurogane-init's supervisor phases, seatd DRM mediation, and CLI workflows (not a live QEMU stream).
         </p>
       </div>
 
@@ -590,9 +588,9 @@
             <span class="gallery-badge">TERMINAL WORKLOAD</span>
             <h4 class="gallery-name">Foot Wayland Terminal</h4>
             <div class="gallery-metrics">
-              <span>RAM: 289 MB</span>
-              <span>BOOT: 4.50s</span>
-              <span>SIZE: 519 MB</span>
+              <span>RAM: 85 MiB</span>
+              <span>BOOT: ~1.8s</span>
+              <span>SIZE: 519.2 MB</span>
             </div>
           </div>
         </div>
@@ -606,9 +604,9 @@
             <span class="gallery-badge">BROWSER KIOSK</span>
             <h4 class="gallery-name">Chromium Ozone Kiosk</h4>
             <div class="gallery-metrics">
-              <span>RAM: 505 MB</span>
+              <span>RAM: 552 MiB</span>
               <span>BOOT: 5.63s</span>
-              <span>SIZE: 785 MB</span>
+              <span>SIZE: 741 MB</span>
             </div>
           </div>
         </div>
@@ -619,11 +617,11 @@
             <img src="assets/demo_mousepad.png" alt="Mousepad Alpine Editor" class="gallery-img" loading="lazy">
           </div>
           <div class="gallery-info">
-            <span class="gallery-badge">ALPINE ULTRA-LIGHT</span>
+            <span class="gallery-badge">ALPINE PRIOR CAPTURE</span>
             <h4 class="gallery-name">Mousepad Text Editor</h4>
             <div class="gallery-metrics">
-              <span>RAM: 57.6 MB</span>
-              <span>BOOT: 2.14s</span>
+              <span>RAM: 57.6 MiB</span>
+              <span>BOOT: 4.29s</span>
               <span>SIZE: 44.8 MB</span>
             </div>
           </div>
@@ -638,9 +636,9 @@
             <span class="gallery-badge">MEDIA PLAYBACK</span>
             <h4 class="gallery-name">VLC Media Appliance</h4>
             <div class="gallery-metrics">
-              <span>RAM: 324 MB</span>
-              <span>BOOT: 5.80s</span>
-              <span>SIZE: 716 MB</span>
+              <span>RAM: 340 MiB</span>
+              <span>BOOT: ~2.8s</span>
+              <span>SIZE: 716.3 MB</span>
             </div>
           </div>
         </div>
@@ -702,7 +700,7 @@
               Requires a Linux host with kernel 6.1+, QEMU (<code class="arch-code-pill">qemu-system-x86_64</code>), KVM enabled (<code class="arch-code-pill">/dev/kvm</code>), and <code class="arch-code-pill">erofs-utils</code>.
             </p>
             <div class="cli-box">
-              <span class="cli-code"><span class="cli-prompt">$</span>git clone https://github.com/devpryan7792/kurogane.git &amp;&amp; cd kurogane</span>
+              <span class="cli-code"><span class="cli-prompt">$</span><span id="quickstart-01">git clone https://github.com/devpryan7792/kurogane.git &amp;&amp; cd kurogane</span></span>
               <button class="btn-copy btn-copy-action" data-target="#quickstart-01" title="Copy">
                 <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
@@ -719,7 +717,7 @@
               Check YAML syntax, package availability, and security sandboxing constraints against the Kurogane schema.
             </p>
             <div class="cli-box">
-              <span class="cli-code"><span class="cli-prompt">$</span>./kurogane validate recipes/terminal-foot.yaml</span>
+              <span class="cli-code"><span class="cli-prompt">$</span><span id="quickstart-02">./kurogane validate recipes/terminal-foot.yaml</span></span>
               <button class="btn-copy btn-copy-action" data-target="#quickstart-02" title="Copy">
                 <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
@@ -736,7 +734,7 @@
               Executes hermetic package staging, stripping unneeded binaries, and packs the payload with <code class="arch-code-pill">mkfs.erofs -zlz4hc,12</code>.
             </p>
             <div class="cli-box">
-              <span class="cli-code"><span class="cli-prompt">$</span>./kurogane build recipes/terminal-foot.yaml</span>
+              <span class="cli-code"><span class="cli-prompt">$</span><span id="quickstart-03">./kurogane build recipes/terminal-foot.yaml</span></span>
               <button class="btn-copy btn-copy-action" data-target="#quickstart-03" title="Copy">
                 <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
@@ -753,7 +751,7 @@
               Launches the cartridge in QEMU with KVM, virtio-gpu DRM scanout, and seatd input arbitration.
             </p>
             <div class="cli-box">
-              <span class="cli-code"><span class="cli-prompt">$</span>./kurogane run recipes/terminal-foot.yaml</span>
+              <span class="cli-code"><span class="cli-prompt">$</span><span id="quickstart-04">./kurogane run recipes/terminal-foot.yaml</span></span>
               <button class="btn-copy btn-copy-action" data-target="#quickstart-04" title="Copy">
                 <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
@@ -770,7 +768,7 @@
               Combines multiple cartridges into a single GPT disk with UEFI systemd-boot menu and flashes to target media.
             </p>
             <div class="cli-box">
-              <span class="cli-code"><span class="cli-prompt">$</span>sudo ./kurogane flash --target /dev/sdX recipes/terminal-foot.yaml recipes/browser-chromium.yaml</span>
+              <span class="cli-code"><span class="cli-prompt">$</span><span id="quickstart-05">sudo ./kurogane flash --target /dev/sdX recipes/terminal-foot.yaml recipes/browser-chromium.yaml</span></span>
               <button class="btn-copy btn-copy-action" data-target="#quickstart-05" title="Copy">
                 <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
@@ -803,8 +801,8 @@
             <div class="brand-title">KUROGANE <span class="brand-kanji">黒鉄</span></div>
           </div>
           <p class="footer-desc">
-            A static Rust micro-supervisor and immutable appliance engine for Linux. 
-            Deterministic EROFS cartridges, sub-2s cold boot, zero-allocation pre-exec sandboxing.
+            A Rust micro-supervisor (dynamic glibc on GNU hosts; static builds require musl) and immutable appliance engine for Linux.
+            Deterministic EROFS cartridges and pre-exec Landlock/Seccomp sandboxing.
           </p>
         </div>
 
@@ -812,7 +810,7 @@
           <div class="footer-col-title">Documentation</div>
           <ul class="footer-links">
             <li><a href="https://github.com/devpryan7792/kurogane/blob/main/ARCHITECTURE.md" class="footer-link">Architecture Spec (v2.0)</a></li>
-            <li><a href="https://github.com/devpryan7792/kurogane/blob/main/EXPLAINER.md" class="footer-link">Deep-Dive Explainer</a></li>
+            <li><a href="https://github.com/devpryan7792/kurogane/blob/main/ARCHITECTURE.md" class="footer-link">Architecture Deep-Dive</a></li>
             <li><a href="https://github.com/devpryan7792/kurogane/blob/main/BENCHMARKS.md" class="footer-link">Physical Benchmarks</a></li>
             <li><a href="https://github.com/devpryan7792/kurogane/blob/main/docs/FLASHING_GUIDE.md" class="footer-link">Flashing Guide</a></li>
           </ul>
@@ -830,8 +828,8 @@
       </div>
 
       <div class="footer-bottom">
-        <span>&copy; 2026 Kurogane OS Project. Engineered under @devpryan7792. MIT License.</span>
-        <span>ZERO-THEATER VERIFIED // SUB-2S COLD BOOT // EROFS IMMUTABILITY</span>
+        <span>&copy; 2026 Kurogane OS Project. MIT License.</span>
+        <span>ALPHA APPLIANCE ENGINE // EROFS // RUST PID 1</span>
       </div>
     </div>
   </footer>

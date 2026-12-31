@@ -20,15 +20,14 @@ INIT_BIN = REPO_ROOT / "crates" / "kurogane-init" / "target" / "release" / "kuro
 
 def test_truncated_ancillary_scm_rights_injection():
     """
-    Fault Injection 1: Inject malformed / truncated SCM_RIGHTS ancillary data.
-    Verifies that the proxy rejects desynchronization attacks and does not leak FDs.
+    Fault Injection 1: Inject malformed Wayland header (size < 8) + SCM_RIGHTS ancillary FD.
+    Verifies proxy disconnects the offending client, closes/does not leak FDs, and stays alive.
     """
-    print("\n==> [Epoch 5] Fault Injection: Truncated SCM_RIGHTS Ancillary Desync...")
+    print("\n==> [Epoch 5] Fault Injection: Malformed Frame + SCM_RIGHTS Ancillary FD...")
     with tempfile.TemporaryDirectory(prefix="kurogane_fault_") as tmpdir:
         proxy_sock_path = os.path.join(tmpdir, "proxy.sock")
         comp_sock_path = os.path.join(tmpdir, "comp.sock")
 
-        # Mock Wayland compositor listening socket
         comp_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         comp_server.bind(comp_sock_path)
         comp_server.listen(1)
@@ -38,25 +37,43 @@ def test_truncated_ancillary_scm_rights_injection():
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        time.sleep(0.15)
+        deadline = time.monotonic() + 2.0
+        while not os.path.exists(proxy_sock_path) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert os.path.exists(proxy_sock_path), "Proxy socket did not bind"
 
         try:
-            # Client connects to proxy
+            fd_dir = Path(f"/proc/{proxy_proc.pid}/fd")
+            baseline_fds = len(os.listdir(fd_dir)) if fd_dir.exists() else None
+
             client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             client.connect(proxy_sock_path)
             comp_conn, _ = comp_server.accept()
 
-            # Client sends SCM_RIGHTS with 0 bytes payload (adversarial desync)
+            # Send malformed header claiming size=4 (< 8 minimum) with an attached FD
             dummy_fd = os.open("/dev/null", os.O_RDONLY)
-            # Send truncated control message without payload
-            msg = b"\x01\x00\x00\x00\x0c\x00\x00\x00"  # Valid header len=12
-            socket.send_fds(client, [msg], [dummy_fd])
+            bad_msg = b"\x01\x00\x00\x00\x00\x00\x04\x00"  # obj=1, op=0, size=4 (invalid!)
+            socket.send_fds(client, [bad_msg], [dummy_fd])
             os.close(dummy_fd)
 
-            time.sleep(0.05)
-            # Proxy must not crash and connection remains robust or gracefully closed
-            assert proxy_proc.poll() is None, "Proxy supervisor crashed under SCM_RIGHTS desync fault injection!"
-            print("  -> PASS: Truncated SCM_RIGHTS handled with zero crash or memory unsafety.")
+            client.settimeout(1.0)
+            resp = client.recv(64)
+            assert resp == b"", f"Expected proxy to disconnect malformed client, got {resp!r}"
+            client.close()
+            comp_conn.close()
+
+            deadline_fd = time.monotonic() + 1.0
+            while baseline_fds is not None and time.monotonic() < deadline_fd:
+                if len(os.listdir(fd_dir)) <= baseline_fds:
+                    break
+                time.sleep(0.01)
+
+            if baseline_fds is not None:
+                after_fds = len(os.listdir(fd_dir))
+                assert after_fds <= baseline_fds, f"FD leak detected: baseline={baseline_fds}, after={after_fds}"
+
+            assert proxy_proc.poll() is None, "Proxy crashed under malformed SCM_RIGHTS fault injection!"
+            print("  -> PASS: Malformed header+SCM_RIGHTS disconnected cleanly with zero FD leak or crash.")
         finally:
             proxy_proc.terminate()
             proxy_proc.wait(timeout=1.0)
@@ -65,27 +82,26 @@ def test_truncated_ancillary_scm_rights_injection():
 
 def test_unexpected_child_sigkill_injection():
     """
-    Fault Injection 2: Abrupt SIGTERM on supervisor running a child sleep process.
-    Verifies bounded termination under 2.0s (no hang).
+    Fault Injection 2: Verify `kurogane-init --hold` stays alive until SIGTERM,
+    then terminates cleanly within 2.0s (no hang or early crash).
     """
-    print("\n==> [Epoch 5] Fault Injection: Supervisor Bounded Termination...")
-    start = time.time()
-    # Execute a simple sleep command via kurogane-init
+    print("\n==> [Epoch 5] Fault Injection: Bounded SIGTERM Termination on --hold...")
+    start = time.monotonic()
     proc = subprocess.Popen(
-        [str(INIT_BIN), "sleep", "10"],
+        [str(INIT_BIN), "--hold"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    time.sleep(0.1)
+    time.sleep(0.05)
+    assert proc.poll() is None, f"kurogane-init --hold exited prematurely (rc={proc.returncode})"
 
-    # Send SIGTERM to supervisor and verify bounded exit
     proc.terminate()
     proc.wait(timeout=2.0)
-    elapsed = (time.time() - start)
+    elapsed = time.monotonic() - start
 
     assert proc.returncode is not None
-    assert elapsed < 2.0, f"Supervisor termination exceeded 2.0s bound: {elapsed:.2f}s"
-    print(f"  -> PASS: Supervisor bounded termination completed in {elapsed*1000:.2f} ms (rc={proc.returncode}).")
+    assert elapsed < 2.0, f"Termination exceeded 2.0s bound: {elapsed:.2f}s"
+    print(f"  -> PASS: --hold stayed live then terminated cleanly on SIGTERM in {elapsed*1000:.2f} ms (rc={proc.returncode}).")
 
 
 def test_fd_exhaustion_injection():

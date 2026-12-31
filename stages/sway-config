@@ -1,51 +1,42 @@
 # ==============================================================================
-# Cartilage OS — Minimalist i3/Sway Compositor Configuration
-# 100% i3-compatible, ultra-low memory, dual-modkey (Alt & Super/Win) support
+# Kurogane OS — Minimalist i3/Sway Compositor Configuration
+# i3-compatible, dual-modkey (Alt & Super/Win) support
 # ==============================================================================
 
-# Typography
 font pango:monospace 10
 
-# Window styling: crisp 3px border with distinct Tokyo Night focus colors
 default_border pixel 3
 default_floating_border pixel 3
 hide_edge_borders none
 
-# Focus palette: glowing cyan/blue for active window, muted dark slate for inactive
 client.focused          #7aa2f7 #7aa2f7 #16161e #2ac3de #7aa2f7
 client.focused_inactive #24283b #24283b #a9b1d6 #24283b #24283b
 client.unfocused        #1a1b26 #1a1b26 #565f89 #1a1b26 #1a1b26
 client.urgent           #f7768e #f7768e #ffffff #f7768e #f7768e
 
-# Drag floating windows with Alt or Super + Left Mouse Click
 floating_modifier Mod1 normal
 floating_modifier Mod4 normal
 
-# Target applications (universal wrappers)
-set $term /usr/bin/foot --app-id="cartilage-term" /usr/bin/cartilage-session-term
+set $term /usr/bin/foot --app-id="kurogane-term" /usr/bin/kurogane-session-term
 set $term_new /usr/bin/foot /bin/bash
-set $browser /usr/bin/cartilage-browser
-set $media /usr/bin/cartilage-media
-set $menu /usr/bin/foot --title="Cartilage Menu" --app-id="cartilage-menu" /usr/bin/cartilage-menu
+set $browser /usr/bin/kurogane-browser
+set $media /usr/bin/kurogane-media
+set $menu /usr/bin/foot --title="Kurogane Menu" --app-id="kurogane-menu" /usr/bin/kurogane-menu
 
-# Solid Tokyo Night desktop background
 output * bg #1a1b26 solid_color
 
-# Workspaces
 set $ws1 "1:term"
 set $ws2 "2:web"
 set $ws3 "3:media"
 set $ws4 "4:misc"
 
-# Keybindings: Application spawning (Supports BOTH Alt and Super)
+# Application spawning (Alt+b/Mod4+b reserved for splith below)
 bindsym Mod1+Return exec $term_new
 bindsym Mod4+Return exec $term_new
 bindsym Mod1+t exec $term_new
 bindsym Mod4+t exec $term_new
 bindsym Mod1+w exec $browser
 bindsym Mod4+w exec $browser
-bindsym Mod1+b exec $browser
-bindsym Mod4+b exec $browser
 bindsym Mod1+Shift+Return exec $browser
 bindsym Mod4+Shift+Return exec $browser
 bindsym Mod1+m exec $media
@@ -55,17 +46,14 @@ bindsym Mod4+d exec $menu
 bindsym Mod1+space exec $menu
 bindsym Mod4+space exec $menu
 
-# Mouse bindings: Right-click opens menu, middle-click opens terminal
 bindsym --whole-window button3 exec $menu
 bindsym --whole-window button2 exec $term_new
 
-# Keybindings: Window kill
 bindsym Mod1+Shift+q kill
 bindsym Mod4+Shift+q kill
 bindsym Mod1+q kill
 bindsym Mod4+q kill
 
-# Keybindings: Workspace navigation
 bindsym Mod1+1 workspace number $ws1
 bindsym Mod4+1 workspace number $ws1
 bindsym Mod1+2 workspace number $ws2
@@ -75,7 +63,6 @@ bindsym Mod4+3 workspace number $ws3
 bindsym Mod1+4 workspace number $ws4
 bindsym Mod4+4 workspace number $ws4
 
-# Keybindings: Move container to workspace
 bindsym Mod1+Shift+1 move container to workspace number $ws1
 bindsym Mod4+Shift+1 move container to workspace number $ws1
 bindsym Mod1+Shift+2 move container to workspace number $ws2
@@ -85,7 +72,6 @@ bindsym Mod4+Shift+3 move container to workspace number $ws3
 bindsym Mod1+Shift+4 move container to workspace number $ws4
 bindsym Mod4+Shift+4 move container to workspace number $ws4
 
-# Focus navigation (vi-keys and arrows)
 bindsym Mod1+h focus left
 bindsym Mod4+h focus left
 bindsym Mod1+j focus down
@@ -103,7 +89,6 @@ bindsym Mod4+Up focus up
 bindsym Mod1+Right focus right
 bindsym Mod4+Right focus right
 
-# Move container
 bindsym Mod1+Shift+h move left
 bindsym Mod4+Shift+h move left
 bindsym Mod1+Shift+j move down
@@ -125,15 +110,13 @@ bindsym Mod4+f fullscreen toggle
 bindsym Mod1+Shift+space floating toggle
 bindsym Mod4+Shift+space floating toggle
 
-# Clean appliance termination via sway exit (trapped by PID 1 for poweroff)
+# Clean appliance termination via sway exit (handled by PID 1)
 bindsym Mod1+Shift+e exec swaymsg exit
 bindsym Mod4+Shift+e exec swaymsg exit
 
-# Explicitly enable Xwayland for graphical X11 tools
 xwayland enable
 
-# Assign applications to dedicated workspaces
-assign [app_id="cartilage-term"] number $ws1
+assign [app_id="kurogane-term"] number $ws1
 assign [app_id="foot"] number $ws1
 assign [class="(?i)dillo"] number $ws2
 assign [app_id="chromium"] number $ws2
@@ -143,19 +126,16 @@ assign [class="(?i)mpv"] number $ws3
 assign [app_id="vlc"] number $ws3
 assign [class="(?i)vlc"] number $ws3
 
-# Floating rules for popup utilities
-for_window [app_id="cartilage-menu"] floating enable, resize set 620 400, move position center
+for_window [app_id="kurogane-menu"] floating enable, resize set 620 400, move position center
 
-# Autostart initial developer workstation session & Anti-Void Guardian
 exec $term
 exec $browser
-exec /usr/bin/cartilage-anti-void
+exec /usr/bin/kurogane-anti-void
 
-# Status Bar (swaybar) with workspace tabs and live system telemetry
 bar {
     position bottom
     swaybar_command swaybar
-    status_command /usr/bin/cartilage-status
+    status_command /usr/bin/kurogane-status
     bindsym button1 exec $menu
     bindsym button3 exec $menu
     colors {

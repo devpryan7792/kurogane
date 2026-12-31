@@ -1,18 +1,58 @@
 use nix::mount::{mount, MsFlags};
 use std::fs;
-use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{exit, Command};
 
 use kurogane_init::{
-    event_loop, hardware, sandbox, seccomp, signals, storage, wayland_proxy, KuroganeError,
-    SupervisorConfig, SupervisorState,
+    event_loop, hardware, sandbox, seccomp, signals, storage, timer, wayland_proxy,
+    BufferSealPolicy, KuroganeError, SupervisorConfig, SupervisorState, VerityConfig,
 };
 
 const NONE: Option<&'static str> = None;
 
-/// State 1: Assembly of /proc, /sys, /dev, /run, /dev/pts, /dev/shm
+/// Action returned by `execution()` to distinguish `SIGTERM` reboot vs poweroff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownAction {
+    PowerOff,
+    Reboot,
+}
+
+/// Formats a short stack-allocated trace message (`<= 32` bytes) with zero heap allocation.
+fn trace_cgroup_limit_mb(mb: u64) {
+    let mut buf = [0u8; 32];
+    let prefix = b"memory.max=";
+    let suffix = b"MB";
+    let mut digits = [0u8; 20];
+    let mut n = mb;
+    let mut dlen = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+        digits[..dlen].reverse();
+    }
+    let mut pos = 0usize;
+    buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    let dcopy = dlen.min(buf.len() - pos - suffix.len());
+    buf[pos..pos + dcopy].copy_from_slice(&digits[..dcopy]);
+    pos += dcopy;
+    buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+    pos += suffix.len();
+    kurogane_init::tracing::record_global(
+        kurogane_init::tracing::Subsystem::Supervisor,
+        kurogane_init::tracing::event_code::CGROUP_CONFIG,
+        &buf[..pos],
+    );
+}
+
+/// State 1: Assembly of /proc, /sys, /dev, /run, /dev/pts, /dev/shm, /tmp
 pub fn init_vfs() -> Result<(), KuroganeError> {
     let mounts = [
         (
@@ -27,12 +67,17 @@ pub fn init_vfs() -> Result<(), KuroganeError> {
             "sysfs",
             MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         ),
-        ("devtmpfs", "/dev", "devtmpfs", MsFlags::MS_NOSUID),
+        (
+            "devtmpfs",
+            "/dev",
+            "devtmpfs",
+            MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        ),
         (
             "tmpfs",
             "/run",
             "tmpfs",
-            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         ),
     ];
 
@@ -42,7 +87,6 @@ pub fn init_vfs() -> Result<(), KuroganeError> {
             fs::create_dir_all(target_path).unwrap_or_default();
         }
         if let Err(e) = mount(Some(src), target_path, Some(fstype), flags, NONE) {
-            // EBUSY means it's already mounted
             if e != nix::errno::Errno::EBUSY {
                 return Err(KuroganeError::VfsMountError(target, e));
             }
@@ -64,7 +108,7 @@ pub fn init_vfs() -> Result<(), KuroganeError> {
         Some("tmpfs"),
         "/dev/shm",
         Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         NONE,
     )
     .unwrap_or_default();
@@ -74,7 +118,7 @@ pub fn init_vfs() -> Result<(), KuroganeError> {
         Some("tmpfs"),
         "/tmp",
         Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         Some("mode=1777"),
     );
     if let Err(e) = tmp_res {
@@ -206,11 +250,7 @@ pub fn init_cgroups_with_governor(recipe_max_mb: Option<u64>) -> Result<(), Kuro
                 e,
             ));
         }
-        kurogane_init::trace_event!(
-            kurogane_init::tracing::Subsystem::Supervisor,
-            kurogane_init::tracing::event_code::CGROUP_CONFIG,
-            &format!("memory.max set to {} MB", limit_bytes / (1024 * 1024))
-        );
+        trace_cgroup_limit_mb(limit_bytes / (1024 * 1024));
     }
 
     // Configure Pressure Stall Information (PSI) monitoring if available
@@ -252,7 +292,7 @@ pub fn hardware_arbitration() -> Result<(), KuroganeError> {
                 break;
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        timer::MonotonicTimer::sleep(std::time::Duration::from_millis(10));
     }
     if let Ok(entries) = fs::read_dir("/dev/input") {
         for entry in entries.flatten() {
@@ -262,10 +302,9 @@ pub fn hardware_arbitration() -> Result<(), KuroganeError> {
         }
     }
 
-    // Call interrogate/env/seat directly so trigger_sysfs_coldplug is not executed twice.
+    // `seatd` is started in `execution()` AFTER `SignalManager::new()` so its PID is tracked.
     let choice = hardware::DrmManager::interrogate_drm();
     hardware::DrmManager::apply_renderer_env(&choice);
-    hardware::DrmManager::init_seat()?;
     println!(
         "\x1b[1;32m[kurogane-init]\x1b[0m Hardware arbitration complete: {:?}",
         choice
@@ -280,32 +319,17 @@ pub fn generate_asound_conf(card_num: &str) -> String {
 
 /// State 4: Audio Initialization & Universal ALSA Multiplexing
 pub fn init_audio() -> Result<(), KuroganeError> {
-    let mut card_num = "0".to_string();
-
-    if let Ok(cards_content) = fs::read_to_string("/proc/asound/cards") {
-        for line in cards_content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_lowercase();
-            if !lower.contains("hdmi") && !lower.contains("displayport") {
-                if let Some(first_word) = trimmed.split_whitespace().next() {
-                    if first_word.parse::<u32>().is_ok() {
-                        card_num = first_word.to_string();
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let card_num = hardware::AlsaManager::select_default_card();
 
     let asound_conf = generate_asound_conf(&card_num);
     let run_asound = Path::new("/run/asound.conf");
     let _ = fs::write(run_asound, asound_conf);
 
     let etc_asound = Path::new("/etc/asound.conf");
-    if etc_asound.exists() || Path::new("/etc").exists() {
+    let already_symlink = fs::symlink_metadata(etc_asound)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !already_symlink && (etc_asound.exists() || Path::new("/etc").exists()) {
         let _ = mount(Some(run_asound), etc_asound, NONE, MsFlags::MS_BIND, NONE);
     }
 
@@ -321,32 +345,261 @@ pub fn init_audio() -> Result<(), KuroganeError> {
 }
 
 pub fn cartridge_mount() -> Result<(), KuroganeError> {
-    println!("\x1b[1;34m[kurogane-init]\x1b[0m Initializing persistent storage subsystem...");
-    let mode = storage::StorageManager::mount_storage()?;
+    println!("\x1b[1;34m[kurogane-init]\x1b[0m Initializing storage subsystem...");
+    let mut config = SupervisorConfig::load_from_dir(kurogane_init::CONFIG_DIR);
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    config.apply_cmdline_overrides(&cmdline);
+
+    // Wire A/B slot arbitration on boot when cmdline specifies slot/tries.
+    let slot_status = storage::SlotManager::parse_cmdline_slot(&cmdline);
+    let active_slot = storage::SlotManager::resolve_slot(&slot_status);
     println!(
-        "\x1b[1;32m[kurogane-init]\x1b[0m Storage mounted successfully: {:?}",
-        mode
+        "\x1b[1;34m[kurogane-init]\x1b[0m Boot slot resolved: {:?} (active={:?}, tries={}, ok={})",
+        active_slot,
+        slot_status.active_slot,
+        slot_status.tries_remaining,
+        slot_status.is_successful
     );
+
+    // Wire dm-verity verification when kurogane.verity_root= (or legacy kurogane.verity=) is present.
+    if let Some(root_hash) = storage::StorageManager::get_kernel_verity_hash() {
+        let root_dev = kurogane_init::parse_cmdline_value(&cmdline, "root").ok_or_else(|| {
+            KuroganeError::VerityVerificationError(
+                "kurogane.verity_root set without root= block device (fail-closed)".into(),
+            )
+        })?;
+        let mut verity_cfg = VerityConfig::new(root_dev, root_hash);
+        verity_cfg.hash_offset = storage::StorageManager::get_kernel_verity_hash_offset(&cmdline);
+        storage::StorageManager::verify_cartridge_verity(&verity_cfg)?;
+    }
+
+    // Honor kurogane.storage= / kurogane.quota= BEFORE mounting (falling back to /etc/kurogane/*).
+    let storage_mode = kurogane_init::parse_cmdline_value(&cmdline, "kurogane.storage")
+        .unwrap_or(config.storage_mode.as_str());
+    let quota = kurogane_init::parse_cmdline_value(&cmdline, "kurogane.quota")
+        .unwrap_or(config.quota.as_str());
+
+    let mode = storage::StorageManager::mount_storage_with_config(storage_mode, quota)?;
+    println!(
+        "\x1b[1;32m[kurogane-init]\x1b[0m Storage mounted successfully: {:?} (mode={}, quota={})",
+        mode, storage_mode, quota
+    );
+
+    // Verify existing dual-slot ledger on persistent volumes if present.
+    if matches!(mode, storage::StorageMode::Persistent(_)) {
+        let ledger_path = Path::new("/data/.kurogane_state.ledger");
+        match storage::StorageStateLedger::read_latest_state(ledger_path) {
+            Ok(Some(block)) => {
+                println!(
+                    "\x1b[1;32m[kurogane-init]\x1b[0m Verified persistent state ledger (seq={})",
+                    block.sequence
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "[kurogane-init] [WARN] Persistent state ledger verification failed: {:?}",
+                    e
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
-pub fn execution() -> Result<(), KuroganeError> {
+fn wait_for_path(path: &Path, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while !path.exists() && std::time::Instant::now() < deadline {
+        timer::MonotonicTimer::sleep(std::time::Duration::from_millis(10));
+    }
+    path.exists()
+}
+
+fn shell_escape_single(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn ensure_runtime_dir(path: &Path) {
+    if !path.exists() {
+        let _ = fs::create_dir_all(path);
+    }
+    if let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+        unsafe {
+            libc::chown(c_path.as_ptr(), 1000, 1000);
+            libc::chmod(c_path.as_ptr(), 0o700);
+        }
+    }
+}
+
+fn resolve_bin(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "none" {
+        return None;
+    }
+    if Path::new(trimmed).is_absolute() && Path::new(trimmed).exists() {
+        Some(trimmed.to_string())
+    } else {
+        let candidates = [
+            format!("/usr/bin/{}", trimmed),
+            format!("/bin/{}", trimmed),
+            format!("/usr/local/bin/{}", trimmed),
+        ];
+        for cand in candidates {
+            if Path::new(&cand).exists() {
+                return Some(cand);
+            }
+        }
+        if Path::new(trimmed).exists() {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn build_compositor_invocation(
+    comp_bin: &str,
+    entrypoint: &str,
+    args: &[String],
+    proxy_holder: Option<&str>,
+) -> (String, Vec<String>) {
+    if let Some(holder) = proxy_holder {
+        if comp_bin.ends_with("cage") {
+            return (
+                comp_bin.to_string(),
+                vec![
+                    "-s".to_string(),
+                    "--".to_string(),
+                    holder.to_string(),
+                    "--hold".to_string(),
+                ],
+            );
+        }
+    }
+
+    if comp_bin.ends_with("cage") {
+        let mut cargs = vec!["-s".to_string(), "--".to_string(), entrypoint.to_string()];
+        cargs.extend(args.iter().cloned());
+        (comp_bin.to_string(), cargs)
+    } else if comp_bin.ends_with("sway") {
+        let cfg_path = "/etc/kurogane/sway.conf";
+        if Path::new(cfg_path).exists() {
+            (
+                comp_bin.to_string(),
+                vec!["-c".to_string(), cfg_path.to_string()],
+            )
+        } else if !entrypoint.trim().is_empty()
+            && !entrypoint.ends_with("sway")
+            && proxy_holder.is_none()
+        {
+            let mut cmd_parts = vec![shell_escape_single(entrypoint)];
+            for a in args {
+                cmd_parts.push(shell_escape_single(a));
+            }
+            let generated = "/run/kurogane-sway.conf";
+            let _ = fs::write(generated, format!("exec {}\n", cmd_parts.join(" ")));
+            (
+                comp_bin.to_string(),
+                vec!["-c".to_string(), generated.to_string()],
+            )
+        } else {
+            (comp_bin.to_string(), vec![])
+        }
+    } else if comp_bin.ends_with("dwl") || comp_bin.ends_with("labwc") {
+        if !entrypoint.trim().is_empty() && proxy_holder.is_none() {
+            let mut cmd_parts = vec![shell_escape_single(entrypoint)];
+            for a in args {
+                cmd_parts.push(shell_escape_single(a));
+            }
+            (
+                comp_bin.to_string(),
+                vec!["-s".to_string(), cmd_parts.join(" ")],
+            )
+        } else {
+            (comp_bin.to_string(), vec![])
+        }
+    } else {
+        (comp_bin.to_string(), args.to_vec())
+    }
+}
+
+fn spawn_sandboxed_proxy(
+    self_exe: &Path,
+    proxy_sock: &str,
+    comp_sock: &str,
+    seal_policy: BufferSealPolicy,
+) -> Result<nix::unistd::Pid, KuroganeError> {
+    let seal_arg = match seal_policy {
+        BufferSealPolicy::RejectUnsealed => "enforce",
+        BufferSealPolicy::AutoApplySeals => "auto",
+        BufferSealPolicy::Disabled => "auto",
+    };
+    let mut proxy_cmd = Command::new(self_exe);
+    proxy_cmd.args(["--proxy", proxy_sock, comp_sock, "--seals", seal_arg]);
+
+    let run_user_c = std::ffi::CString::new("/run/user/1000").unwrap();
+    let comp_dir_c = std::ffi::CString::new("/run/kurogane-comp").unwrap();
+    let run_user_ptr = run_user_c.as_ptr() as usize;
+    let comp_dir_ptr = comp_dir_c.as_ptr() as usize;
+    let bpf_filter = seccomp::compile_appliance_bpf_filter();
+
+    unsafe {
+        proxy_cmd.pre_exec(move || {
+            if signals::unblock_signals_async_safe() != 0 {
+                libc::_exit(121);
+            }
+            let _ = libc::setpgid(0, 0);
+
+            let rules = [
+                sandbox::LandlockPathRuleRaw {
+                    path: run_user_ptr as *const libc::c_char,
+                    allowed_access: sandbox::LANDLOCK_RUNTIME_DIR_FS,
+                    required: true,
+                },
+                sandbox::LandlockPathRuleRaw {
+                    path: comp_dir_ptr as *const libc::c_char,
+                    allowed_access: sandbox::LANDLOCK_SOCK_CONNECT_FS,
+                    required: true,
+                },
+            ];
+            if sandbox::apply_landlock_rules_raw(&rules) < 0 {
+                libc::_exit(sandbox::exit_code::PRIVILEGE_LANDLOCK_FAILED);
+            }
+            if seccomp::apply_seccomp_filter_raw(&bpf_filter) != 0 {
+                libc::_exit(sandbox::exit_code::PRIVILEGE_SECCOMP_FAILED);
+            }
+            if sandbox::drop_privileges_fail_closed(1000, 1000).is_err() {
+                libc::_exit(sandbox::exit_code::PRIVILEGE_RETAINED_ROOT);
+            }
+            Ok(())
+        });
+    }
+
+    let child = proxy_cmd
+        .spawn()
+        .map_err(|_| KuroganeError::WaylandProxyError("Failed to spawn sandboxed Wayland proxy"))?;
+    let p = child.id() as i32;
+    let cgroup_procs = "/sys/fs/cgroup/kurogane/cgroup.procs";
+    if Path::new(cgroup_procs).exists() {
+        let _ = fs::write(cgroup_procs, format!("{}\n", p));
+    }
+    Ok(nix::unistd::Pid::from_raw(p))
+}
+
+pub fn execution() -> Result<ShutdownAction, KuroganeError> {
     println!("\x1b[1;34m[kurogane-init]\x1b[0m Inspecting baked appliance configuration...");
-    let config = SupervisorConfig::load_from_dir("/etc/cartilage");
+    let mut config = SupervisorConfig::load_from_dir(kurogane_init::CONFIG_DIR);
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    config.apply_cmdline_overrides(&cmdline);
+    let seal_policy = kurogane_init::parse_seal_policy(&cmdline)?;
     println!(
-        "\x1b[1;32m[kurogane-init]\x1b[0m Appliance Target: compositor='{}', entrypoint='{}'",
-        config.compositor, config.entrypoint
+        "\x1b[1;32m[kurogane-init]\x1b[0m Appliance Target: compositor='{}', entrypoint='{}', seals={:?}",
+        config.compositor, config.entrypoint, seal_policy
     );
 
     let run_user = Path::new("/run/user/1000");
-    if !run_user.exists() {
-        let _ = fs::create_dir_all(run_user);
-    }
-    unsafe {
-        let c_path = std::ffi::CString::new("/run/user/1000").unwrap();
-        libc::chown(c_path.as_ptr(), 1000, 1000);
-        libc::chmod(c_path.as_ptr(), 0o700);
-    }
+    ensure_runtime_dir(run_user);
 
     // Setup runtime environment for Wayland & Seat
     std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
@@ -360,106 +613,83 @@ pub fn execution() -> Result<(), KuroganeError> {
         std::env::set_var(k, v);
     }
 
-    let resolve_bin = |name: &str| -> Option<String> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() || trimmed == "none" {
-            return None;
-        }
-        if Path::new(trimmed).is_absolute() && Path::new(trimmed).exists() {
-            Some(trimmed.to_string())
-        } else {
-            let candidates = [
-                format!("/usr/bin/{}", trimmed),
-                format!("/bin/{}", trimmed),
-                format!("/usr/local/bin/{}", trimmed),
-            ];
-            for cand in candidates {
-                if Path::new(&cand).exists() {
-                    return Some(cand);
-                }
-            }
-            if Path::new(trimmed).exists() {
-                Some(trimmed.to_string())
-            } else {
-                None
-            }
-        }
-    };
+    let verify_mode = kurogane_init::is_verify_app_mode(&cmdline);
 
-    // Automated verification mode flag (parsed after spawning, never short-circuits without running app).
-    let verify_mode = fs::read_to_string("/proc/cmdline")
-        .map(|cmdline| {
-            cmdline.contains("cartilage_test=verify_app")
-                || cmdline.contains("kurogane_test=verify_app")
-        })
-        .unwrap_or(false);
+    // Initialize signalfd + epoll BEFORE spawning seatd, compositor, proxy, or client.
+    let mut event_loop = event_loop::EventLoop::new()?;
+    let mut seatd_pid = hardware::DrmManager::init_seat_tracked()?;
 
-    // Spawn unprivileged Wayland Switchboard Proxy daemon when explicitly configured
     let self_exe =
         std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("/proc/self/exe"));
-    let mut proxy_pid = if config.compositor == "proxy" {
-        println!("\x1b[1;34m[kurogane-init]\x1b[0m Spawning unprivileged Wayland proxy helper (UID 1000)...");
-        let mut proxy_cmd = Command::new(&self_exe);
-        proxy_cmd.args([
-            "--proxy",
-            "/run/user/1000/wayland-0",
-            "/run/user/1000/wayland-internal",
-        ]);
-        unsafe {
-            proxy_cmd.pre_exec(|| {
-                if sandbox::drop_privileges_fail_closed(1000, 1000).is_err() {
-                    libc::_exit(sandbox::exit_code::PRIVILEGE_RETAINED_ROOT);
-                }
-                Ok(())
-            });
-        }
-        match proxy_cmd.spawn() {
-            Ok(child) => {
-                let p = child.id() as i32;
-                let cgroup_procs = "/sys/fs/cgroup/kurogane/cgroup.procs";
-                if Path::new(cgroup_procs).exists() {
-                    let _ = fs::write(cgroup_procs, format!("{}\n", p));
-                }
-                Some(nix::unistd::Pid::from_raw(p))
-            }
-            Err(e) => {
-                eprintln!("[kurogane-init] [WARN] Could not spawn proxy helper: {}", e);
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mut backend_comp_pid: Option<nix::unistd::Pid> = None;
+    let mut proxy_pid: Option<nix::unistd::Pid> = None;
 
-    // Determine actual binary to spawn.
-    let (target_bin, target_args): (String, Vec<String>) =
-        if let Some(comp_bin) = resolve_bin(&config.compositor) {
-            if comp_bin.ends_with("cage") {
-                let mut args = vec![
-                    "-s".to_string(),
-                    "--".to_string(),
-                    config.entrypoint.clone(),
-                ];
-                args.extend(config.args.clone());
-                (comp_bin, args)
-            } else if comp_bin.ends_with("sway") {
-                let cfg_path = "/etc/cartilage/sway.conf";
-                if Path::new(cfg_path).exists() {
-                    (comp_bin, vec!["-c".to_string(), cfg_path.to_string()])
-                } else {
-                    (comp_bin, vec![])
+    let (target_bin, target_args, is_proxy_client): (String, Vec<String>, bool) =
+        if config.compositor == "proxy" {
+            let comp_runtime_dir = Path::new("/run/kurogane-comp");
+            ensure_runtime_dir(comp_runtime_dir);
+            let comp_sock = "/run/kurogane-comp/wayland-0";
+            let proxy_sock = "/run/user/1000/wayland-0";
+            let _ = fs::remove_file(comp_sock);
+            let _ = fs::remove_file(proxy_sock);
+
+            // 1. Spawn backend compositor bound to /run/kurogane-comp/wayland-0
+            let backend_bin = resolve_bin(&config.proxy_backend).ok_or(
+                KuroganeError::WaylandProxyError("proxy_backend compositor binary not found"),
+            )?;
+            let holder_str = self_exe.to_string_lossy().to_string();
+            let (comp_exe, comp_args) =
+                build_compositor_invocation(&backend_bin, "", &[], Some(&holder_str));
+            let comp_pid = spawn_sandboxed_appliance_with_runtime(
+                &comp_exe,
+                &comp_args,
+                "/data",
+                "/run/kurogane-comp",
+                true,
+            )?;
+            backend_comp_pid = Some(comp_pid);
+
+            if !wait_for_path(Path::new(comp_sock), std::time::Duration::from_secs(5)) {
+                let mut extras = vec![comp_pid];
+                if let Some(sp) = seatd_pid {
+                    extras.push(sp);
                 }
-            } else if comp_bin.ends_with("labwc") {
-                (comp_bin, vec![])
-            } else {
-                (comp_bin, config.args.clone())
+                let _ = deterministic_teardown_pids(None, &extras);
+                return Err(KuroganeError::WaylandProxyError(
+                    "Backend compositor failed to bind /run/kurogane-comp/wayland-0",
+                ));
             }
+
+            // 2. Spawn sandboxed proxy helper listening on /run/user/1000/wayland-0 -> /run/kurogane-comp/wayland-0
+            let ppid = spawn_sandboxed_proxy(&self_exe, proxy_sock, comp_sock, seal_policy)?;
+            proxy_pid = Some(ppid);
+
+            if !wait_for_path(Path::new(proxy_sock), std::time::Duration::from_secs(3)) {
+                let mut extras = vec![ppid, comp_pid];
+                if let Some(sp) = seatd_pid {
+                    extras.push(sp);
+                }
+                let _ = deterministic_teardown_pids(None, &extras);
+                return Err(KuroganeError::WaylandProxyError(
+                    "Sandboxed proxy failed to bind /run/user/1000/wayland-0",
+                ));
+            }
+
+            // 3. Client connects strictly to /run/user/1000/wayland-0
+            let entry_bin = resolve_bin(&config.entrypoint).ok_or(
+                KuroganeError::WaylandProxyError("Appliance entrypoint binary not found"),
+            )?;
+            (entry_bin, config.args.clone(), true)
+        } else if let Some(comp_bin) = resolve_bin(&config.compositor) {
+            let (b, a) =
+                build_compositor_invocation(&comp_bin, &config.entrypoint, &config.args, None);
+            (b, a, false)
         } else if let Some(entry_bin) = resolve_bin(&config.entrypoint) {
-            (entry_bin, config.args.clone())
+            (entry_bin, config.args.clone(), false)
         } else if Path::new("/usr/bin/true").exists() {
-            ("/usr/bin/true".to_string(), vec![])
+            ("/usr/bin/true".to_string(), vec![], false)
         } else {
-            ("true".to_string(), vec![])
+            ("true".to_string(), vec![], false)
         };
 
     println!(
@@ -467,34 +697,46 @@ pub fn execution() -> Result<(), KuroganeError> {
         target_bin, target_args
     );
 
-    let mut event_loop = event_loop::EventLoop::new()?;
-    let child_pid = spawn_sandboxed_appliance(&target_bin, &target_args, "/data")?;
+    let child_pid = spawn_sandboxed_appliance_with_runtime(
+        &target_bin,
+        &target_args,
+        "/data",
+        "/run/user/1000",
+        !is_proxy_client && is_compositor_bin(&target_bin),
+    )?;
 
     println!(
         "\x1b[1;34m[kurogane-init]\x1b[0m Entering root PID 1 supervisor loop (signalfd + waitpid) for child PID: {:?}",
         child_pid
     );
 
-    // Single-threaded reactive signal supervisor loop in PID 1 (Zero-poll, true O(1) reactor)
-    'event_loop: loop {
-        let triggered = event_loop.poll_indefinite()?;
+    let mut child_reaped = false;
+    let mut shutdown_action = ShutdownAction::PowerOff;
+    let mut token_buf = [0u64; 16];
+    let mut sig_buf = [signals::SignalEvent::Ignored(0); 16];
+    let mut reap_buf = [(
+        nix::unistd::Pid::from_raw(0),
+        nix::sys::wait::WaitStatus::StillAlive,
+    ); 16];
 
-        for token in triggered {
+    // Single-threaded reactive signal supervisor loop (zero heap allocation in steady state).
+    'event_loop: loop {
+        let n_tokens =
+            event_loop.poll_timeout_into(nix::sys::epoll::EpollTimeout::NONE, &mut token_buf)?;
+
+        for &token in &token_buf[..n_tokens] {
             if token == event_loop::TOKEN_SIGNAL {
-                // Drain queued signalfd signals
-                let signals = event_loop.dispatch_signals()?;
-                for sig in signals {
+                let n_sigs = event_loop.dispatch_signals_into(&mut sig_buf)?;
+                for &sig in &sig_buf[..n_sigs] {
                     match sig {
-                        signals::SignalEvent::PowerOff | signals::SignalEvent::Reboot => {
-                            println!("\x1b[1;33m[kurogane-init]\x1b[0m Shutdown signal received. Forwarding SIGTERM to children...");
-                            let _ = nix::sys::signal::kill(
-                                child_pid,
-                                nix::sys::signal::Signal::SIGTERM,
-                            );
-                            if let Some(ppid) = proxy_pid {
-                                let _ =
-                                    nix::sys::signal::kill(ppid, nix::sys::signal::Signal::SIGTERM);
-                            }
+                        signals::SignalEvent::PowerOff => {
+                            println!("\x1b[1;33m[kurogane-init]\x1b[0m Power-off signal received. Forwarding SIGTERM to children...");
+                            shutdown_action = ShutdownAction::PowerOff;
+                            break 'event_loop;
+                        }
+                        signals::SignalEvent::Reboot => {
+                            println!("\x1b[1;33m[kurogane-init]\x1b[0m Reboot signal (SIGTERM) received. Forwarding SIGTERM to children...");
+                            shutdown_action = ShutdownAction::Reboot;
                             break 'event_loop;
                         }
                         signals::SignalEvent::ChildExit(pid, status) => {
@@ -509,20 +751,50 @@ pub fn execution() -> Result<(), KuroganeError> {
                                 }
                                 break 'event_loop;
                             } else if Some(pid) == proxy_pid {
-                                // Isolate proxy crash from PID 1: log and clear handle without tearing down supervisor.
                                 eprintln!("\x1b[1;33m[kurogane-init]\x1b[0m Supervised proxy helper exited with status: {} (isolated from PID 1)", status);
                                 proxy_pid = None;
+                            } else if Some(pid) == backend_comp_pid {
+                                eprintln!("\x1b[1;33m[kurogane-init]\x1b[0m Backend compositor exited with status: {}", status);
+                                backend_comp_pid = None;
+                                break 'event_loop;
+                            } else if Some(pid) == seatd_pid {
+                                eprintln!(
+                                    "\x1b[1;33m[kurogane-init]\x1b[0m seatd exited with status: {}",
+                                    status
+                                );
+                                seatd_pid = None;
                             }
                         }
-                        _ => {}
+                        signals::SignalEvent::ChildKilled(pid, signo) => {
+                            if pid == child_pid {
+                                eprintln!("\x1b[1;31m[kurogane-init]\x1b[0m Supervised child killed by signal: {}", signo);
+                                if verify_mode {
+                                    eprintln!("\x1b[1;31m[TEST-FAIL]\x1b[0m Appliance {} killed by signal {}.", config.entrypoint, signo);
+                                }
+                                break 'event_loop;
+                            } else if Some(pid) == proxy_pid {
+                                eprintln!("\x1b[1;33m[kurogane-init]\x1b[0m Supervised proxy helper killed by signal: {} (isolated from PID 1)", signo);
+                                proxy_pid = None;
+                            } else if Some(pid) == backend_comp_pid {
+                                eprintln!("\x1b[1;31m[kurogane-init]\x1b[0m Backend compositor killed by signal: {}", signo);
+                                backend_comp_pid = None;
+                                break 'event_loop;
+                            } else if Some(pid) == seatd_pid {
+                                eprintln!(
+                                    "\x1b[1;31m[kurogane-init]\x1b[0m seatd killed by signal: {}",
+                                    signo
+                                );
+                                seatd_pid = None;
+                            }
+                        }
+                        signals::SignalEvent::Ignored(_) => {}
                     }
                 }
 
-                // Drain all orphaned zombies non-blockingly upon signal notification
-                // (handles POSIX signal coalescing where multiple children exit concurrently)
-                let reaped = event_loop::EventLoop::reap_zombies();
-                for (pid, status) in reaped {
+                let n_reaped = event_loop::EventLoop::reap_zombies_into(&mut reap_buf);
+                for &(pid, status) in &reap_buf[..n_reaped] {
                     if pid == child_pid {
+                        child_reaped = true;
                         if verify_mode {
                             if matches!(status, nix::sys::wait::WaitStatus::Exited(_, 0)) {
                                 println!("\x1b[1;32m[TEST-PASS]\x1b[0m Appliance {} exited cleanly (status 0).", config.entrypoint);
@@ -534,35 +806,56 @@ pub fn execution() -> Result<(), KuroganeError> {
                     } else if Some(pid) == proxy_pid {
                         eprintln!("\x1b[1;33m[kurogane-init]\x1b[0m Reaped proxy helper {:?} (isolated from PID 1)", status);
                         proxy_pid = None;
+                    } else if Some(pid) == backend_comp_pid {
+                        backend_comp_pid = None;
+                        break 'event_loop;
+                    } else if Some(pid) == seatd_pid {
+                        seatd_pid = None;
                     }
                 }
             }
         }
     }
 
+    let mut extra_pids = Vec::with_capacity(3);
     if let Some(ppid) = proxy_pid {
-        let _ = nix::sys::signal::kill(ppid, nix::sys::signal::Signal::SIGTERM);
+        extra_pids.push(ppid);
     }
-    deterministic_teardown(Some(child_pid)).map(|_| ())
+    if let Some(bpid) = backend_comp_pid {
+        extra_pids.push(bpid);
+    }
+    if let Some(spid) = seatd_pid {
+        extra_pids.push(spid);
+    }
+
+    let target_child = if child_reaped { None } else { Some(child_pid) };
+    deterministic_teardown_pids(target_child, &extra_pids).map(|_| shutdown_action)
+}
+
+fn is_compositor_bin(target_bin: &str) -> bool {
+    target_bin.ends_with("cage")
+        || target_bin.ends_with("labwc")
+        || target_bin.ends_with("sway")
+        || target_bin.ends_with("dwl")
 }
 
 /// Spawns the supervised appliance child process within an async-signal-safe sandbox envelope:
-/// 1. Landlock LSM filesystem path confinement (/data and /run/user/1000 read-write only, raw syscalls)
-/// 2. Pre-compiled Seccomp-BPF banned syscall confinement filter (raw prctl, zero heap allocations)
-/// 3. Async-signal-safe drop to unprivileged UID/GID 1000 (via libc::setuid/setgid)
-/// 4. Parent-side Cgroups v2 governor attachment (post-fork zero allocator lock hazards)
-pub fn spawn_sandboxed_appliance(
+/// 1. Unblocks `{SIGCHLD, SIGTERM, SIGINT, SIGPWR}` before `execve`
+/// 2. Places child in its own process group (`setpgid(0, 0)`) for clean `-pgid` teardown
+/// 3. Least-privilege Landlock LSM filesystem path confinement (no EXECUTE/MAKE_CHAR/MAKE_BLOCK/IOCTL_DEV on data/run/tmp)
+/// 4. Pre-compiled tightened Seccomp-BPF filter (`compile_appliance_bpf_filter()`)
+/// 5. Atomic fail-closed drop to unprivileged UID/GID 1000 (+ bounding set drop + `PR_SET_DUMPABLE=0`)
+/// 6. Parent-side Cgroups v2 governor attachment
+pub fn spawn_sandboxed_appliance_with_runtime(
     target_bin: &str,
     target_args: &[String],
     data_dir: &str,
+    xdg_runtime_dir: &str,
+    is_compositor: bool,
 ) -> Result<nix::unistd::Pid, KuroganeError> {
     let mut cmd = Command::new(target_bin);
     cmd.args(target_args);
-    cmd.env("XDG_RUNTIME_DIR", "/run/user/1000");
-    let is_compositor = target_bin.ends_with("cage")
-        || target_bin.ends_with("labwc")
-        || target_bin.ends_with("sway")
-        || target_bin.ends_with("dwl");
+    cmd.env("XDG_RUNTIME_DIR", xdg_runtime_dir);
     if is_compositor {
         cmd.env_remove("WAYLAND_DISPLAY");
         cmd.env_remove("WAYLAND_SOCKET");
@@ -588,30 +881,51 @@ pub fn spawn_sandboxed_appliance(
     let dev_ptr = dev_c.as_ptr() as usize;
     let tmp_ptr = tmp_c.as_ptr() as usize;
 
-    // Pre-compile Seccomp BPF filter before fork(2) (zero heap allocations in pre_exec, no Box::leak)
-    let bpf_filter = seccomp::compile_bpf_filter(seccomp::BANNED_SYSCALLS);
+    let bpf_filter = seccomp::compile_appliance_bpf_filter();
 
     unsafe {
         cmd.pre_exec(move || {
-            // 1. Raw stack Landlock application (zero heap allocations, fail-closed on rejection)
-            let rw_ptrs = [
-                data_ptr as *const libc::c_char,
-                run_ptr as *const libc::c_char,
-                dev_ptr as *const libc::c_char,
-                tmp_ptr as *const libc::c_char,
+            // 0. Unblock signalfd-masked signals and isolate child process group for `-pgid` teardown
+            if signals::unblock_signals_async_safe() != 0 {
+                libc::_exit(121);
+            }
+            let _ = libc::setpgid(0, 0);
+
+            // 1. Least-privilege Landlock application (zero heap allocations, fail-closed on required path error)
+            let rules = [
+                sandbox::LandlockPathRuleRaw {
+                    path: data_ptr as *const libc::c_char,
+                    allowed_access: sandbox::LANDLOCK_DATA_RW_FS,
+                    required: true,
+                },
+                sandbox::LandlockPathRuleRaw {
+                    path: run_ptr as *const libc::c_char,
+                    allowed_access: sandbox::LANDLOCK_RUNTIME_DIR_FS,
+                    required: false,
+                },
+                sandbox::LandlockPathRuleRaw {
+                    path: tmp_ptr as *const libc::c_char,
+                    allowed_access: sandbox::LANDLOCK_RUNTIME_DIR_FS,
+                    required: false,
+                },
+                sandbox::LandlockPathRuleRaw {
+                    path: dev_ptr as *const libc::c_char,
+                    allowed_access: sandbox::LANDLOCK_DEV_RW_FS,
+                    required: false,
+                },
             ];
-            let landlock_res = sandbox::apply_landlock_sandbox_raw(&rw_ptrs);
+            let landlock_res = sandbox::apply_landlock_rules_raw(&rules);
             if landlock_res < 0 {
                 libc::_exit(sandbox::exit_code::PRIVILEGE_LANDLOCK_FAILED);
             }
 
-            // 2. Raw stack Seccomp BPF installation (zero heap allocations, fail-closed)
+            // 2. Tightened Seccomp-BPF installation (zero heap allocations, fail-closed)
             let seccomp_res = seccomp::apply_seccomp_filter_raw(&bpf_filter);
             if seccomp_res != 0 {
                 libc::_exit(sandbox::exit_code::PRIVILEGE_SECCOMP_FAILED);
             }
 
-            // 3. Atomic fail-closed privilege drop + capability zeroing
+            // 3. Atomic fail-closed privilege drop + bounding set drop + capability zeroing + dumpable=0
             if sandbox::drop_privileges_fail_closed(1000, 1000).is_err() {
                 libc::_exit(sandbox::exit_code::PRIVILEGE_RETAINED_ROOT);
             }
@@ -634,55 +948,89 @@ pub fn spawn_sandboxed_appliance(
     Ok(nix::unistd::Pid::from_raw(child_pid))
 }
 
-pub fn deterministic_teardown(
+pub fn spawn_sandboxed_appliance(
+    target_bin: &str,
+    target_args: &[String],
+    data_dir: &str,
+) -> Result<nix::unistd::Pid, KuroganeError> {
+    spawn_sandboxed_appliance_with_runtime(
+        target_bin,
+        target_args,
+        data_dir,
+        "/run/user/1000",
+        is_compositor_bin(target_bin),
+    )
+}
+
+fn terminate_process_group(pid: nix::unistd::Pid) {
+    // Check immediately if already reaped or nonexistent (avoid ECHILD 100ms spin / PID reuse).
+    match nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+        Ok(nix::sys::wait::WaitStatus::Exited(_, _))
+        | Ok(nix::sys::wait::WaitStatus::Signaled(_, _, _))
+        | Err(nix::errno::Errno::ECHILD) => return,
+        _ => {}
+    }
+
+    let pgid = nix::unistd::Pid::from_raw(-pid.as_raw());
+    if nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGTERM).is_err() {
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+    }
+
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(100) {
+        match nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+            Ok(nix::sys::wait::WaitStatus::Exited(_, _))
+            | Ok(nix::sys::wait::WaitStatus::Signaled(_, _, _))
+            | Err(nix::errno::Errno::ECHILD) => return,
+            _ => timer::MonotonicTimer::sleep(std::time::Duration::from_millis(2)),
+        }
+    }
+    if nix::sys::signal::kill(pgid, nix::sys::signal::Signal::SIGKILL).is_err() {
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+    }
+}
+
+pub fn deterministic_teardown_pids(
     child_pid: Option<nix::unistd::Pid>,
+    extra_pids: &[nix::unistd::Pid],
 ) -> Result<kurogane_init::TeardownReport, KuroganeError> {
     println!("\x1b[1;33m[kurogane-init]\x1b[0m App Exited. Commencing Deterministic Teardown...");
 
-    // 1. Graceful child signal & bounded termination
+    // 1. Signal primary child process group, then auxiliary tracked helpers (proxy, backend compositor, seatd).
     if let Some(pid) = child_pid {
-        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_millis(100) {
-            match nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
-                Ok(nix::sys::wait::WaitStatus::Exited(_, _))
-                | Ok(nix::sys::wait::WaitStatus::Signaled(_, _, _)) => break,
-                _ => std::thread::sleep(std::time::Duration::from_millis(2)),
-            }
-        }
-        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+        terminate_process_group(pid);
+    }
+    for &pid in extra_pids {
+        terminate_process_group(pid);
     }
 
-    // 2. Non-blocking drain of all orphaned zombie child processes
+    // 2. If running inside the kurogane cgroup v2 subtree, terminate any remaining descendants atomically.
+    let cgroup_kill = Path::new("/sys/fs/cgroup/kurogane/cgroup.kill");
+    if cgroup_kill.exists() {
+        let _ = fs::write(cgroup_kill, "1\n");
+    }
+
+    // 3. Non-blocking drain of all orphaned zombie child processes
     let reaped = event_loop::EventLoop::reap_zombies();
 
-    // 3. Flush & unmount persistent storage volume
-    let mut syncfs_clean = true;
-    let mut unmount_clean = true;
+    // 4. Flush & unmount persistent storage volume, reporting real clean-unmount outcome
+    let (syncfs_clean, unmount_clean) =
+        match storage::StorageManager::unmount_data_volume(Path::new("/data")) {
+            Ok(clean) => (true, clean),
+            Err(e) => {
+                eprintln!("[teardown] [WARN] Failed to unmount /data cleanly: {:?}", e);
+                (false, false)
+            }
+        };
 
-    if let Err(e) = storage::StorageManager::unmount_data_volume(Path::new("/data")) {
-        eprintln!("[teardown] [WARN] Failed to unmount /data cleanly: {:?}", e);
-        syncfs_clean = false;
-        unmount_clean = false;
-    }
-
-    // 4. Detach RAM overlay
-    let _ = nix::mount::umount2("/overlay", nix::mount::MntFlags::MNT_DETACH);
-
-    // 5. Clear loop devices
-    if let Ok(file) = fs::File::open("/dev/loop0") {
-        unsafe {
-            nix::libc::ioctl(file.as_raw_fd(), 0x4C01);
-        }
-    }
-
-    // 6. Global kernel barrier
+    // 5. Global kernel barrier
     unsafe {
         libc::sync();
     }
 
     println!(
-        "\x1b[1;32m[kurogane-init]\x1b[0m Teardown complete with verified persistence guarantees."
+        "\x1b[1;32m[kurogane-init]\x1b[0m Teardown complete (syncfs_clean={}, unmount_clean={}).",
+        syncfs_clean, unmount_clean
     );
     Ok(kurogane_init::TeardownReport {
         syncfs_clean,
@@ -691,25 +1039,47 @@ pub fn deterministic_teardown(
     })
 }
 
+pub fn deterministic_teardown(
+    child_pid: Option<nix::unistd::Pid>,
+) -> Result<kurogane_init::TeardownReport, KuroganeError> {
+    deterministic_teardown_pids(child_pid, &[])
+}
+
 pub fn teardown() -> Result<(), KuroganeError> {
     deterministic_teardown(None).map(|_| ())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    if args.len() >= 2 && args[1] == "--hold" {
+        loop {
+            unsafe {
+                libc::pause();
+            }
+        }
+    }
+
     if args.len() >= 4 && args[1] == "--proxy" {
         let proxy_sock = &args[2];
         let comp_sock = &args[3];
+        let mut seal_policy = BufferSealPolicy::AutoApplySeals;
+        if args.len() >= 6 && args[4] == "--seals" {
+            seal_policy = match args[5].as_str() {
+                "enforce" => BufferSealPolicy::RejectUnsealed,
+                "auto" => BufferSealPolicy::AutoApplySeals,
+                other => {
+                    eprintln!("[kurogane-init] Invalid --seals value: {}", other);
+                    std::process::exit(2);
+                }
+            };
+        }
         println!(
-            "\x1b[1;32m[kurogane-init]\x1b[0m Running Wayland proxy mode (single-threaded reactor): {} -> {}",
-            proxy_sock, comp_sock
+            "\x1b[1;32m[kurogane-init]\x1b[0m Running Wayland proxy mode (single-threaded reactor, seals={:?}): {} -> {}",
+            seal_policy, proxy_sock, comp_sock
         );
-        wayland_proxy::run_standalone_reactor(
-            proxy_sock,
-            comp_sock,
-            kurogane_init::BufferSealPolicy::AutoApplySeals,
-        )
-        .expect("start proxy reactor");
+        wayland_proxy::run_standalone_reactor(proxy_sock, comp_sock, seal_policy)
+            .expect("start proxy reactor");
         std::process::exit(0);
     }
 
@@ -738,6 +1108,53 @@ fn main() {
             },
             "io_uring" => unsafe {
                 libc::syscall(libc::SYS_io_uring_setup, 0, 0);
+            },
+            "unshare" => unsafe {
+                libc::syscall(libc::SYS_unshare, libc::CLONE_NEWUSER);
+            },
+            "setns" => unsafe {
+                libc::syscall(libc::SYS_setns, -1, 0);
+            },
+            "userfaultfd" => unsafe {
+                libc::syscall(libc::SYS_userfaultfd, 0);
+            },
+            "mount" => unsafe {
+                libc::syscall(
+                    libc::SYS_mount,
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::c_char>(),
+                    std::ptr::null::<libc::c_char>(),
+                    0u64,
+                    std::ptr::null::<libc::c_void>(),
+                );
+            },
+            "process_vm_readv" => unsafe {
+                libc::syscall(libc::SYS_process_vm_readv, 0, 0, 0, 0, 0, 0);
+            },
+            "clone_newuser" => unsafe {
+                libc::syscall(libc::SYS_clone, libc::CLONE_NEWUSER as libc::c_ulong, 0);
+            },
+            "clone3" => {
+                let rc = unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0usize) };
+                if rc == -1 && nix::errno::Errno::last_raw() == libc::ENOSYS {
+                    println!("CLONE3_ENOSYS_BLOCKED");
+                    std::process::exit(0);
+                }
+                eprintln!(
+                    "CLONE3_UNEXPECTED: rc={} errno={}",
+                    rc,
+                    nix::errno::Errno::last_raw()
+                );
+                std::process::exit(1);
+            }
+            "tiocsti" => unsafe {
+                let mut byte = 0u8;
+                libc::syscall(
+                    libc::SYS_ioctl,
+                    -1,
+                    seccomp::IOCTL_TIOCSTI as libc::c_ulong,
+                    &mut byte as *mut u8,
+                );
             },
             "allowed" => {
                 let pid = unsafe { libc::getpid() };
@@ -959,17 +1376,40 @@ fn main() {
             SupervisorState::CartridgeMount => {
                 current_state = current_state.step(cartridge_mount());
             }
-            SupervisorState::Execution => {
-                match execution() {
-                    Ok(_) => {
-                        println!("\x1b[1;32m[kurogane-init]\x1b[0m Cartridge cycle completed. Powering off.");
-                        unsafe {
-                            libc::reboot(libc::RB_POWER_OFF);
+            SupervisorState::Execution => match execution() {
+                Ok(action) => {
+                    unsafe {
+                        libc::sync();
+                    }
+                    if std::process::id() == 1 {
+                        let cmd = match action {
+                            ShutdownAction::Reboot => {
+                                println!("\x1b[1;32m[kurogane-init]\x1b[0m Cartridge cycle completed. Rebooting.");
+                                libc::RB_AUTOBOOT
+                            }
+                            ShutdownAction::PowerOff => {
+                                println!("\x1b[1;32m[kurogane-init]\x1b[0m Cartridge cycle completed. Powering off.");
+                                libc::RB_POWER_OFF
+                            }
+                        };
+                        let rc = unsafe { libc::reboot(cmd) };
+                        if rc != 0 {
+                            eprintln!(
+                                "[kurogane-init] reboot({:#x}) failed (errno={}); halting PID 1 instead of looping.",
+                                cmd,
+                                nix::errno::Errno::last_raw()
+                            );
+                        }
+                        loop {
+                            unsafe {
+                                libc::pause();
+                            }
                         }
                     }
-                    Err(e) => current_state = SupervisorState::Recovery(e),
+                    exit(0);
                 }
-            }
+                Err(e) => current_state = SupervisorState::Recovery(e),
+            },
             SupervisorState::Recovery(err) => {
                 eprintln!(
                     "\x1b[1;31m[kurogane-init]\x1b[0m CRITICAL FAILURE: {:?}",

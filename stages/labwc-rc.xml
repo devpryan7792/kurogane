@@ -20,33 +20,33 @@
       <action name="Execute" command="foot /bin/bash" />
     </keybind>
     <keybind key="A-w">
-      <action name="Execute" command="/usr/bin/cartilage-browser" />
+      <action name="Execute" command="/usr/bin/kurogane-browser" />
     </keybind>
     <keybind key="W-w">
-      <action name="Execute" command="/usr/bin/cartilage-browser" />
+      <action name="Execute" command="/usr/bin/kurogane-browser" />
     </keybind>
     <keybind key="A-b">
-      <action name="Execute" command="/usr/bin/cartilage-browser" />
+      <action name="Execute" command="/usr/bin/kurogane-browser" />
     </keybind>
     <keybind key="A-m">
-      <action name="Execute" command="/usr/bin/cartilage-media" />
+      <action name="Execute" command="/usr/bin/kurogane-media" />
     </keybind>
     <keybind key="W-m">
-      <action name="Execute" command="/usr/bin/cartilage-media" />
+      <action name="Execute" command="/usr/bin/kurogane-media" />
     </keybind>
 
     <!-- Quick Menu Launchers -->
     <keybind key="A-d">
-      <action name="Execute" command="foot --title='Cartilage Menu' --app-id='cartilage-menu' /usr/bin/cartilage-menu" />
+      <action name="Execute" command="foot --title='Kurogane Menu' --app-id='kurogane-menu' /usr/bin/kurogane-menu" />
     </keybind>
     <keybind key="W-d">
-      <action name="Execute" command="foot --title='Cartilage Menu' --app-id='cartilage-menu' /usr/bin/cartilage-menu" />
+      <action name="Execute" command="foot --title='Kurogane Menu' --app-id='kurogane-menu' /usr/bin/kurogane-menu" />
     </keybind>
     <keybind key="A-space">
-      <action name="Execute" command="foot --title='Cartilage Menu' --app-id='cartilage-menu' /usr/bin/cartilage-menu" />
+      <action name="Execute" command="foot --title='Kurogane Menu' --app-id='kurogane-menu' /usr/bin/kurogane-menu" />
     </keybind>
     <keybind key="W-space">
-      <action name="Execute" command="foot --title='Cartilage Menu' --app-id='cartilage-menu' /usr/bin/cartilage-menu" />
+      <action name="Execute" command="foot --title='Kurogane Menu' --app-id='kurogane-menu' /usr/bin/kurogane-menu" />
     </keybind>
 
     <!-- Window Management -->
@@ -70,11 +70,9 @@
   <mouse>
     <default />
     <context name="Root">
-      <!-- Right click on desktop background opens application menu -->
       <mousebind button="Right" action="Press">
         <action name="ShowMenu" menu="root-menu" />
       </mousebind>
-      <!-- Middle click opens terminal -->
       <mousebind button="Middle" action="Press">
         <action name="Execute" command="foot /bin/bash" />
       </mousebind>
@@ -82,7 +80,7 @@
   </mouse>
 
   <windowRules>
-    <windowRule identifier="cartilage-menu">
+    <windowRule identifier="kurogane-menu">
       <action name="AlwaysOnTop" />
     </windowRule>
   </windowRules>

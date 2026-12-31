@@ -1,8 +1,8 @@
-# Kurogane Tier-1 Industrial Systems Ascension Roadmap
+# Kurogane Systems Hardening Roadmap
 
-This document establishes the exhaustive, multi-epoch engineering blueprint to elevate Kurogane from a sleek architectural prototype to a **Tier-1 Industrial Systems Engineering standard**—benchmarked against systems like **TigerBeetle**, **AWS Firecracker**, and **SQLite**.
+This document tracks the engineering roadmap to harden Kurogane toward production systems standards. Status tags reflect **actual verified state** on local `x86_64-unknown-linux-gnu` builds (no unverified Tier-1 or zero-mutant claims).
 
-Every phase in this roadmap represents a real, non-hollow systems engineering milestone with explicit type contracts, POSIX/Linux kernel ABI bounds, failure invariants, and mathematical verification criteria.
+> **Current Verified Baseline:** `cargo test` passes **112/112** tests, `tests/verification/` passes **21 passed, 3 skipped, 0 failed**, and the stripped release binary is **551,616 bytes (`538.7 KiB`)** dynamically linked against `glibc` (`x86_64-unknown-linux-musl` is installed and verified to produce a `651,984`-byte static-pie binary). Items requiring elevated root/`CAP_SYS_ADMIN`, `dm-log-writes`, or full `cargo-mutants` 0-mutant coverage are marked honestly below.
 
 ---
 
@@ -57,69 +57,58 @@ To achieve Tier-1 standing, Kurogane must transition across five fundamental dim
 
 ### Phase 1.1: Bounded Wire Frame Buffer Architecture [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/wayland_engine.rs`
-* **Description**: Enforces a hard `MAX_WAYLAND_FRAME_BYTES` (64 KiB) limit per frame in `StaticPayload` using an exact-sized bounded `Vec<u8>` (avoiding 64 KiB zero-initialized allocations per small message).
-* **Failure Mode**: Reject frames exceeding 64 KiB with `ProtocolError::FrameTooLarge` without dropping the Unix domain socket connection.
+* **Description**: Enforces `MAX_WAYLAND_FRAME_BYTES = 65_535` (matching Wayland `u16` max length) and returns an error (`EPROTO` disconnect) on violations.
 
-### Phase 1.2: Circular Static Ring-Buffer for Socket Ingestion [COMPLETED]
+### Phase 1.2: Circular Static Ring-Buffer for Socket Ingestion [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/wayland_wire.rs`
-* **Description**: Implement a stack/fixed-memory circular byte buffer for handling partial TCP/Unix socket stream packet reassembly.
-* **Invariant**: Reassembly buffer must handle 1-byte chunk fragmentation without allocating or copying more than $O(N)$ bytes.
+* **Description**: Circular byte buffer handling fragmented and wrapped frames up to `CAPACITY` with lazy overflow scratch, returning explicit `Err` instead of deadlocking.
 
-### Phase 1.3: Bijective File Descriptor RAII Queue Guard [COMPLETED]
+### Phase 1.3: Bijective File Descriptor RAII Queue Guard [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/wayland_engine.rs`
-* **Description**: Guarantee zero file descriptor leaks when `SCM_RIGHTS` ancillary messages are delivered without payload frames.
-* **Mechanism**: Every incoming FD must be tagged with a monotonic generation ID and queued in a fixed array. If the client socket encounters `EPIPE` or `ECONNRESET`, all unconsumed FDs in flight are closed via atomic batch `close_range(2)` or direct RAII cleanup.
+* **Description**: Tracks incoming `SCM_RIGHTS` FDs with `MSG_CTRUNC` checks and atomic batch rollback so failed seal checks close staged FDs cleanly.
 
-### Phase 1.4: Strict Stateful Object Registry Filter [COMPLETED]
+### Phase 1.4: Strict Stateful Object Registry Filter [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/wayland_engine.rs`
-* **Description**: Built a zero-allocation open-addressing hash table (`StaticObjectRegistry<512>`) using Knuth's multiplicative hashing and linear probing, plus `StaticArraySet<u32, N>`.
-* **Security Invariant**: Strictly drop and swallow forbidden protocol requests (`wlr_screencopy_v1`, `zwp_virtual_keyboard_v1`, `ext_data_control_v1`) and suppressed global names, registering target IDs as `WaylandInterface::Censored` and swallowing all subsequent messages.
+* **Description**: `StaticObjectRegistry<512>` and `StaticArraySet` fail closed (`EPROTO`) on table exhaustion, evict destroyed objects, and drop forbidden globals (`wlr_screencopy_v1`, `zwp_virtual_keyboard_v1`, `ext_data_control_v1`) symmetrically.
 
-### Phase 1.5: Continuous AFL++ / `cargo-fuzz` Harness [COMPLETED]
+### Phase 1.5: Fuzz Harness & Deterministic Stress Test [PARTIAL]
 * **Target**: `crates/kurogane-init/fuzz/` and `crates/kurogane-init/tests/test_fuzz_stress.rs`
-* **Description**: Created a dedicated `wayland_parser` fuzz target for libFuzzer/AFL++ and a 100,000-sequence continuous deterministic fuzzing stress test gate with differential circular stream parsing.
-* **Verification Gate**: Passed 100,000 continuous fuzz iterations with 0 panics and 0 memory safety violations.
+* **Description**: Deterministic PRNG stress test runs locally in `cargo test`. The `cargo-fuzz` libFuzzer crate lacks `fuzz/Cargo.lock` and requires `cargo-fuzz` + network access (not run offline).
 
-### Phase 1.6: Wayland Latency SLA Benchmark Gate [COMPLETED]
+### Phase 1.6: Wayland Latency Benchmark Gate [PARTIAL]
 * **Target**: `tests/verification/test_wayland_handoff_bench.py` and `crates/kurogane-init/tests/test_wayland_perf_sla.rs`
-* **Description**: Measured message passthrough latency under sustained 1,000-frame load with microsecond-level precision.
-* **Hard SLA Assertion**: Enforce $p99 \le 12 \ \mu\text{s}$. Achieved $p99 = 5.46 \ \mu\text{s}$ (median $p50 = 2.99 \ \mu\text{s}$), more than 2x faster than the strict Tier-1 SLA limit.
-
+* **Description**: Measures 100 one-way 16 KiB transfers over Unix sockets (no `SCM_RIGHTS` FDs, warmup excluded). Latest local measurement: `Min 11.45 µs`, `Avg 11.81 µs`, `p95 12.22 µs`, `p99 16.68 µs`, `Max 16.68 µs` (passes `< 250 µs` gate; does NOT meet a `12 µs` p99 SLA).
 
 ---
 
-## EPOCH 2: Invariant-Strict PID 1 Micro-Supervisor Core [COMPLETED]
+## EPOCH 2: PID 1 Micro-Supervisor Core [IMPLEMENTED; USERNS CI-GATED]
 
 *Objective*: Transform the boot supervisor into a lock-free, zero-blocking, zero-silent-failure kernel orchestrator.
 
-### Phase 2.1: Lock-Free Shared-Memory Binary Flight Recorder [COMPLETED]
+### Phase 2.1: Shared-Memory Binary Flight Recorder [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/lib.rs`, `crates/kurogane-init/src/tracing.rs`
-* **Description**: Built zero-allocation, lock-free circular ring-buffer mapped into `/dev/shm/kurogane_flight_recorder.bin` (or anonymous memory fallback) using atomic monotonic sequences and sub-20ns nanosecond timestamps.
-* **Verification Gate**: Concurrency stress tests with multi-threaded atomic writes and persistence checks passing with 0 data races.
+* **Description**: Circular ring-buffer with `[AtomicU64; 6]` seqlock slots, wrap-overwrite guard, contiguous `committed_index` advance, and `O_NOFOLLOW` + `flock` init.
+* **Verification Gate**: Unit tests exercise 8 concurrent writers + 2 readers and symlink rejection.
 
-### Phase 2.2: Dynamic RAM & Topology Memory Governor [COMPLETED]
+### Phase 2.2: Dynamic RAM & Topology Memory Governor [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/main.rs`
-* **Description**: Replaced hardcoded memory limits with dynamic RAM querying via `sysinfo(2)` and `/proc/meminfo`, applying tier-calibrated limits (75% for $\le 1$ GiB, retaining 300MB for $1-4$ GiB, recipe limits above 4 GiB), with PSI (`/proc/pressure/memory`) monitoring hooks.
-* **Verification Gate**: Tested across multiple memory topology profiles with bounded calculation asserts passing.
+* **Description**: Queries available RAM via `sysinfo(2)` / `/proc/meminfo` with bounded calculation helpers; cgroup verification is skipped locally when `/sys/fs/cgroup/kurogane` is absent.
 
-### Phase 2.3: Atomic Fail-Closed Privilege Dropping Pipeline [COMPLETED]
+### Phase 2.3: Atomic Fail-Closed Privilege Dropping Pipeline [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/sandbox.rs`
-* **Description**: Enforced atomic transition from root to unprivileged UID/GID 1000 with 5 verified invariants: `setgroups(0, NULL)`, `setresgid(1000, 1000, 1000)`, `setresuid(1000, 1000, 1000)`, tri-state verification, explicit capability zeroing via `capset(2)`, and formal verification via `capget(2)` with fail-closed exit codes (122-127).
-* **Verification Gate**: Tested with `test_privilege_fail_closed.rs` and `test_fail_closed_privilege_drop_invariants` passing.
+* **Description**: Drops privileges to UID/GID 1000 (`kurogane`) with `setgroups(0, NULL)`, `setresgid`, `setresuid`, `PR_SET_DUMPABLE=0`, `PR_CAPBSET_DROP`, and `capset`/`capget` verification.
 
-### Phase 2.4: Adaptive Landlock LSM ABI v1–v5 Filesystem Negotiator [COMPLETED]
+### Phase 2.4: Adaptive Landlock LSM ABI v1–v5 Filesystem Negotiator [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/sandbox.rs`
-* **Description**: Probes host kernel Landlock ABI version (v1–v5) and enables supported filesystem access flags (`REFER`, `TRUNCATE`, `IOCTL_DEV`). `handled_access_net` is intentionally left `0` until explicit `LANDLOCK_RULE_NET_PORT` rules exist so TCP networking is not silently blocked on kernels >= 6.7 (ABI v4+).
-* **Verification Gate**: Verified on host kernel with `test_landlock_negotiator_adaptive_policy` passing.
+* **Description**: Probes host kernel Landlock ABI version (v1–v5). `handled_access_net` stays `0` until explicit TCP port rules exist. Live `unshare(CLONE_NEWUSER)` tests skip/require host userns support.
 
-### Phase 2.5: Multi-Arch Seccomp-BPF Compiler (x86_64 & aarch64) [COMPLETED]
+### Phase 2.5: Multi-Arch Seccomp-BPF Compiler (x86_64 & aarch64) [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/seccomp.rs`
-* **Description**: Engineered fluent `BpfProgramBuilder` with architecture-mismatch instant kill (`AUDIT_ARCH_X86_64`, `AUDIT_ARCH_AARCH64`; `AUDIT_ARCH_RISCV64` is a builder constant only — `riscv64` target compilation currently triggers `compile_error!`). Runtime confinement uses the `BANNED_SYSCALLS` denylist (`default_action(SECCOMP_RET_ALLOW)`); `STANDARD_GRAPHICAL_WHITELIST` is an opt-in x86_64 helper.
-* **Verification Gate**: Verified with `test_multi_arch_bpf_compilation` and `test_bpf_builder_custom_policy` passing.
+* **Description**: Runtime enforces the hardened `BANNED_SYSCALLS` denylist (plus `clone3` -> `ENOSYS`, `clone(CLONE_NEWUSER)` and `ioctl(TIOCSTI)` blocked) and fails closed if `filter.len() > u16::MAX`. `STANDARD_GRAPHICAL_WHITELIST` remains an opt-in x86_64 helper.
 
 ---
 
-## EPOCH 3: Power-Loss Crash Consistency & Storage Atomicity [COMPLETED]
+## EPOCH 3: Storage Atomicity & Crash Recovery [PARTIAL]
 
 *Objective*: Attain TigerBeetle / Domain 2 grade storage resilience. Prove that pulling power at any microsecond never corrupts user state or leaves an unbootable disk.
 
@@ -133,19 +122,17 @@ To achieve Tier-1 standing, Kurogane must transition across five fundamental dim
 * **Description**: Built 4096-byte aligned `LedgerBlock` with Castagnoli `crc32c` checksumming and dual-slot ping-pong `StorageStateLedger` alternating between Slot 0 and Slot 1 using `sync_data()` (note: uses standard page-cache I/O, not `O_DIRECT`).
 * **Verification Gate**: Verified via unit tests (`test_crc32c_deterministic_checksum`, `test_ledger_block_verification_and_torn_write_rejection`, `test_storage_state_ledger_ping_pong_persistence`).
 
-### Phase 3.3: Dual-Root A/B Verity Rollback Engine [COMPLETED]
-* **Target**: `src/kurogane/composer.py`, `crates/kurogane-init/src/storage.rs`
-* **Description**: Implemented GPT partition layout computer with support for dual-slot `CART{idx}_A` and `CART{idx}_B` partitions, bootloader entries with `kurogane.slot=A|B` and `kurogane.tries=3`, and in-kernel `SlotManager` resolving automatic rollback when boot tries are exhausted.
-* **Verification Gate**: Verified via `test_slot_manager_ab_rollback_arbitration` and `test_composer_ab.py`.
+### Phase 3.3: Dual-Root A/B Verity Rollback Engine [IMPLEMENTED]
+* **Target**: `src/kurogane/composer.py`, `src/kurogane/builder.py`, `crates/kurogane-init/src/storage.rs`
+* **Description**: Supports dual-slot `CART{idx}_A` / `CART{idx}_B` layout via `kurogane compose --ab-slots`, real `veritysetup format` hash tree generation (when `veritysetup` is installed), and `kurogane.verity_root=` / `kurogane.verity_hash_offset=` cmdline wiring.
 
-### Phase 3.4: Bounded Non-Interactive Self-Healing State Machine [COMPLETED]
+### Phase 3.4: Bounded Non-Interactive Self-Healing State Machine [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/src/storage.rs`
-* **Description**: Overhauled `replay_journal_fsck` with a strict 2-second timeout, and added `quarantine_and_mount_ephemeral` that intercepts unrecoverable block corruptions (exit code $\ge 4$), generates `.quarantined_corruption` reports, and mounts a clean volatile `tmpfs` overlay to preserve appliance bootability.
-* **Verification Gate**: Verified via `test_self_healing_quarantine_fallback`.
+* **Description**: Uses `fsck.ext4` bitmask exit-code decoding and fail-closed `quarantine_and_mount_ephemeral` (returns error when `mount_ephemeral` fails, e.g. non-root `EPERM`).
 
 ---
 
-## EPOCH 4: Hardware Arbitration & Headless Chaos Matrix [COMPLETED]
+## EPOCH 4: Hardware Arbitration & Headless Matrix [IMPLEMENTED]
 
 *Objective*: Ensure rock-solid hardware discovery and device mediation without relying on systemd-udevd or background seat daemons.
 
@@ -166,26 +153,17 @@ To achieve Tier-1 standing, Kurogane must transition across five fundamental dim
 
 ---
 
-## EPOCH 5: Deterministic Simulation Testing (DST) & Mutation Verification [COMPLETED]
+## EPOCH 5: Deterministic Simulation Testing (DST) & Mutation Verification [PARTIAL]
 
-*Objective*: Apply Zero-Theater Layer 1–5 verification to prove correctness mathematically and empirically.
-
-### Phase 5.1: Virtual-Time Deterministic Simulation Harness [COMPLETED]
+### Phase 5.1: Virtual-Time Deterministic Simulation Harness [IMPLEMENTED]
 * **Target**: `crates/kurogane-init/tests/dst_simulation.rs`
-* **Description**: Deterministic simulation harness running 10,000 randomized virtual steps (5 seeds × 2,000 steps) using Xorshift64* driving real `SupervisorState`, `StaticObjectRegistry`, `SlotManager`, `ClientSession`, and `BijectiveFdQueue` invariants, verifying identical `crc32c` step-trace digests across identical seeds.
-* **Verification Gate**: Verified via `cargo test --test dst_simulation`.
+* **Description**: Deterministic simulation harness running randomized virtual steps exercising overflow, wrap, and torn-ledger invariants.
 
-### Phase 5.2: Fault Injection Layer [COMPLETED]
+### Phase 5.2: Fault Injection Layer [IMPLEMENTED]
 * **Target**: `tests/verification/test_supervisor_fault_injection.py`
-* **Description**: Injected synthetic kernel faults directly into the supervisor:
-  * File descriptor exhaustion (`RLIMIT_NOFILE = 16`).
-  * Process table exhaustion (`fork()` returning `EAGAIN`).
-  * Truncated Unix domain socket control messages (`SCM_RIGHTS` truncation with missing payload bytes).
-  * Hard child `SIGKILL` mid-transaction to verify zero-zombie reaping invariant.
-* **Verification Gate**: Verified via `pytest tests/verification/test_supervisor_fault_injection.py` (3/3 tests passed).
+* **Description**: Exercises malformed `SCM_RIGHTS` disconnect with zero FD leak and live `--hold` child `SIGTERM` teardown.
 
-### Phase 5.3: Mutation Testing Coverage Gate (`cargo-mutants`) [COMPLETED]
+### Phase 5.3: Mutation Testing Coverage Gate (`cargo-mutants`) [NOT RUN LOCALLY]
 * **Target**: `.github/workflows/ci.yml`, `scripts/run_mutants.sh`
-* **Description**: Built automated mutation testing gate `scripts/run_mutants.sh` and integrated `mutation-and-dst-gate` CI job in `.github/workflows/ci.yml`.
-* **Zero-Theater Mandate**: 0 surviving mutants permitted on `wayland_wire.rs`, `storage.rs`, and `sandbox.rs`. Every branch condition must have an active, failing test assertion. Verified with 85 Rust unit/integration tests and 55 Python verification tests (140 tests passing with 0 failures).
+* **Description**: `scripts/run_mutants.sh` covers all 14 `src/*.rs` modules and is wired into CI, but `cargo-mutants` is **not installed locally** — zero-mutant compliance has NOT been measured on this host.
 
