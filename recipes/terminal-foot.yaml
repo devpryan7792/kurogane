@@ -10,6 +10,7 @@ runtime:
     - foot
     - cage
     - seatd
+    - ttf-dejavu
   environment:
     XDG_CURRENT_DESKTOP: Wayland
 
