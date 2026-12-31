@@ -226,7 +226,7 @@ Representative figures reported by the author (no automated NVMe/systemd compari
 
 ## Verification
 
-Kurogane enforces zero-theater test coverage across 13 automated stages:
+Kurogane includes automated unit, property, and verification checks across Rust and Python:
 
 ```bash
 ./tests/verification/run_all_verification.sh

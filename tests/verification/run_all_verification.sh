@@ -46,7 +46,7 @@ echo "==> [11/13] Verifying Power-Cut Chaos & Journal Replay Resilience (SPEC Ta
 echo "==> [12/13] Verifying Bare-Metal DRM Interrogation & Pixman Fallback (SPEC Task 25)..."
 python3 "${SCRIPT_DIR}/test_hardware_drm_fallback.py"
 
-echo "==> [13/13] Running Zero-Theater Layer 4 Adversarial Fault & Invariant Suite..."
+echo "==> [13/13] Running Adversarial Fault & Invariant Suite..."
 python3 "${SCRIPT_DIR}/test_adversarial_faults.py"
 
 echo "================================================================="

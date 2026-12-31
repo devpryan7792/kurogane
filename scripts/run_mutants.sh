@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KUROGANE OS - Zero-Theater Mutation Testing Gate
+# KUROGANE OS - Mutation Testing Gate
 # Requires `cargo-mutants` to be installed; refuses to emit a fake pass when missing.
 
 set -euo pipefail

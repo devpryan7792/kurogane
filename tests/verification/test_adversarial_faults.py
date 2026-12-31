@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-KUROGANE OS - Zero-Theater Layer 4 Adversarial Fault Injection & Invariant Suite
+KUROGANE OS - Adversarial Fault Injection & Invariant Suite
 Verifies:
 1. Cryptographic dm-verity tamper detection upon bit-flip corruption.
 2. Single-Threaded PID 1 Invariant (Threads: 1 in /proc/$$/status).
@@ -99,7 +99,7 @@ def test_banned_syscall_sigsys():
 
 def main():
     print("=" * 65)
-    print("  KUROGANE ZERO-THEATER LAYER 4 ADVERSARIAL FAULT SUITE")
+    print("  KUROGANE ADVERSARIAL FAULT SUITE")
     print("=" * 65)
 
     try:
@@ -107,7 +107,7 @@ def main():
         test_verity_bit_flip_fault()
         test_banned_syscall_sigsys()
         print("=" * 65)
-        print("  ALL ZERO-THEATER ADVERSARIAL FAULT INVARIANTS PASSED")
+        print("  ALL ADVERSARIAL FAULT INVARIANTS PASSED")
         print("=" * 65)
         sys.exit(0)
     except AssertionError as e:

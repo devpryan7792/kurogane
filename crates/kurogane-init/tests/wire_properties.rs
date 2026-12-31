@@ -1,6 +1,6 @@
 //! Property-based testing for Wayland wire protocol parsing, serialization bijectivity,
 //! ring buffer stream reassembly, and fuzz resilience.
-//! Verified under Domain 1 & Domain 4 Zero-Theater testing criteria.
+//! Property-based tests for Wayland wire framing, parsing, and seal policies.
 
 use kurogane_init::wayland_engine::is_blacklisted_interface as engine_is_blacklisted_interface;
 use kurogane_init::wayland_wire::{

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Kurogane v3.0 - Zero-Theater Wayland Protocol & Concurrency Invariant Suite
+Kurogane v3.0 - Wayland Protocol & Concurrency Invariant Suite
 Verifies:
 1. Protocol Framing Invariant (I_stream): Fragmented packet delivery preserves 100% wire framing.
 2. Single-Threaded Reactor Invariant: kurogane-init runs strictly as a single OS thread (Threads: 1).

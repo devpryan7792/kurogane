@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main, master ]
 
+permissions:
+  contents: read
+
 jobs:
   rust-core:
     name: Rust Micro-Supervisor & Wire Verification
@@ -36,10 +39,10 @@ jobs:
         run: cargo fmt --manifest-path crates/kurogane-init/Cargo.toml -- --check
 
       - name: Cargo Clippy (-D warnings)
-        run: cargo clippy --manifest-path crates/kurogane-init/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/kurogane-init/Cargo.toml --all-targets -- -D warnings
 
       - name: Cargo Test Suite & Property Verification
-        run: cargo test --manifest-path crates/kurogane-init/Cargo.toml --all-targets -- --nocapture
+        run: cargo test --locked --manifest-path crates/kurogane-init/Cargo.toml --all-targets -- --nocapture
 
   python-unit:
     name: Python Package Unit, Schema & Fallback Tests
@@ -124,7 +127,7 @@ jobs:
       - name: Compile kurogane-init Release Binary
         uses: dtolnay/rust-toolchain@stable
       - run: |
-          cargo build --release --manifest-path crates/kurogane-init/Cargo.toml
+          cargo build --locked --release --manifest-path crates/kurogane-init/Cargo.toml
 
       - name: Run CLI Contract Verification
         run: |
@@ -152,12 +155,12 @@ jobs:
         uses: taiki-e/install-action@cargo-mutants
 
       - name: Run Deterministic Simulation Tests (DST)
-        run: cargo test --manifest-path crates/kurogane-init/Cargo.toml --test dst_simulation -- --nocapture
+        run: cargo test --locked --manifest-path crates/kurogane-init/Cargo.toml --test dst_simulation -- --nocapture
 
       - name: Run Fault Injection & Power-Loss Verification Harness
         run: |
           pip install pytest pyyaml jsonschema
-          cargo build --release --manifest-path crates/kurogane-init/Cargo.toml
+          cargo build --locked --release --manifest-path crates/kurogane-init/Cargo.toml
           pytest tests/verification/ -v
 
       - name: Run Mutation Testing Gate
