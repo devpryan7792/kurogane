@@ -269,6 +269,9 @@ pub fn init_cgroups_with_governor(recipe_max_mb: Option<u64>) -> Result<(), Kuro
 /// State 3: Hardware Arbitration (DRM modesetting interrogation & Pixman CPU fallback)
 pub fn hardware_arbitration() -> Result<(), KuroganeError> {
     use std::os::unix::fs::PermissionsExt;
+    if !Path::new("/dev/dri/card0").exists() {
+        let _ = Command::new("modprobe").arg("virtio-gpu").status();
+    }
     if let Ok(entries) = fs::read_dir("/dev/dri") {
         for entry in entries.flatten() {
             let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o660));
