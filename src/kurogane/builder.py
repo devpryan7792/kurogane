@@ -583,6 +583,10 @@ def build_appliance(
                 f.write(proxy_backend + "\n")
         with open(os.path.join(cfg_dir, "args"), "w", encoding="utf-8") as f:
             f.write("\n".join(args) + ("\n" if args else ""))
+        mem_spec = manifest.get("hardware", {}).get("memory")
+        if isinstance(mem_spec, str) and mem_spec.strip():
+            with open(os.path.join(cfg_dir, "memory"), "w", encoding="utf-8") as f:
+                f.write(mem_spec.strip() + "\n")
         disp_mode = manifest.get("display", {}).get("mode", "desktop")
         with open(os.path.join(cfg_dir, "mode"), "w", encoding="utf-8") as f:
             f.write(disp_mode + "\n")

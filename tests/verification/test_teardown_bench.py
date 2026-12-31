@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Kurogane v3.0 - Instant Teardown Benchmark & Verification (Zero Theater)
-Measures the rollback latency of the VFS teardown sequence (syncfs)
-directly on physical NVMe/block-backed storage (NOT tmpfs) under dirty write load.
+Kurogane v3.0 - Syncfs Teardown Latency Benchmark
+Measures the rollback latency of the VFS teardown sequence (syncfs).
+Set KUROGANE_BENCH_DIR to a physical block-backed directory for NVMe numbers.
 """
 
 import os

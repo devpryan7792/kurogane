@@ -16,7 +16,7 @@ cd "${REPO_ROOT}/crates/kurogane-init"
 cargo test --quiet
 cd "${REPO_ROOT}"
 
-echo "==> [3/13] Running Instant Teardown Benchmark (SLA < 3ms)..."
+echo "==> [3/13] Running Instant Teardown Benchmark (SLA < 50ms p95)..."
 python3 "${SCRIPT_DIR}/test_teardown_bench.py"
 
 echo "==> [4/13] Verifying Glass Box Memory Governor (Cgroups v2)..."

@@ -153,12 +153,21 @@ for i in $(seq 1 50); do
     sleep 0.1
 done
 
+fail_boot() {
+    echo "[hub-loader] FATAL: $1" >&2
+    if grep -qw "kurogane.debug_shell=1" /proc/cmdline 2>/dev/null; then
+        echo "[hub-loader] kurogane.debug_shell=1 set; dropping to emergency shell..." >&2
+        exec sh
+    fi
+    echo "[hub-loader] Halting appliance (set kurogane.debug_shell=1 for recovery shell)." >&2
+    poweroff -f 2>/dev/null || reboot -f 2>/dev/null || exit 1
+}
+
 if [ -z "$CARTRIDGES_DEV" ]; then
     echo "[hub-loader] ERROR: Could not locate partition labeled 'CARTRIDGES'!" >&2
     echo "[hub-loader] Available block devices:" >&2
     blkid 2>/dev/null || ls -l /dev/sd* /dev/vd* 2>/dev/null || true
-    echo "[hub-loader] Dropping to emergency recovery shell..." >&2
-    exec sh
+    fail_boot "missing CARTRIDGES partition"
 fi
 
 echo "[hub-loader] Found CARTRIDGES partition: ${CARTRIDGES_DEV}"
@@ -169,21 +178,18 @@ modprobe exfat 2>/dev/null || true
 
 if ! mount -t exfat "$CARTRIDGES_DEV" "$HUB_MNT" 2>/dev/null && \
    ! mount "$CARTRIDGES_DEV" "$HUB_MNT" 2>/dev/null; then
-    echo "[hub-loader] ERROR: Failed to mount ${CARTRIDGES_DEV} as exFAT!" >&2
-    exec sh
+    fail_boot "failed to mount ${CARTRIDGES_DEV} as exFAT"
 fi
 
 CARTRIDGE_DIR="${HUB_MNT}/cartridges"
 if [ ! -d "$CARTRIDGE_DIR" ]; then
-    echo "[hub-loader] ERROR: Cartridge directory ${CARTRIDGE_DIR} not found!" >&2
-    exec sh
+    fail_boot "cartridge directory ${CARTRIDGE_DIR} not found"
 fi
 
 set -- "$CARTRIDGE_DIR"/*.img
 if [ ! -f "$1" ]; then
-    echo "[hub-loader] ERROR: No cartridge images (*.img) found in ${CARTRIDGE_DIR}!" >&2
     echo "[hub-loader] Place at least one compiled cartridge into /cartridges/ on the exFAT drive." >&2
-    exec sh
+    fail_boot "no cartridge images (*.img) found in ${CARTRIDGE_DIR}"
 fi
 
 TOTAL_CARTRIDGES=$#
@@ -252,21 +258,46 @@ mkdir -p "$TARGET_SYSROOT"
 modprobe loop 2>/dev/null || true
 modprobe erofs 2>/dev/null || true
 
+ROOT_MOUNT_DEV="$CHOSEN_IMG"
+ROOT_MOUNT_OPTS="loop,ro"
+VERITY_SIDECAR="${CHOSEN_IMG}.verity.json"
+if [ -f "$VERITY_SIDECAR" ]; then
+    echo "[hub-loader] Verifying dm-verity sidecar: ${VERITY_SIDECAR}"
+    if ! command -v veritysetup >/dev/null 2>&1; then
+        fail_boot "dm-verity sidecar present but veritysetup binary is missing"
+    fi
+    ROOT_HASH="$(sed -n 's/.*"root_hash"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p' "$VERITY_SIDECAR" | head -n1)"
+    HASH_OFFSET="$(sed -n 's/.*"hash_offset"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$VERITY_SIDECAR" | head -n1)"
+    if [ -z "$ROOT_HASH" ] || [ -z "$HASH_OFFSET" ]; then
+        fail_boot "invalid dm-verity sidecar ${VERITY_SIDECAR}"
+    fi
+    LOOP_DEV="$(losetup -f --show -r "$CHOSEN_IMG")" || fail_boot "failed to attach loop device for ${CHOSEN_IMG}"
+    if ! veritysetup open "$LOOP_DEV" kurogane-root "$LOOP_DEV" "$ROOT_HASH" --hash-offset="$HASH_OFFSET"; then
+        losetup -d "$LOOP_DEV" 2>/dev/null || true
+        fail_boot "dm-verity verification failed for ${CHOSEN_IMG}"
+    fi
+    ROOT_MOUNT_DEV="/dev/mapper/kurogane-root"
+    ROOT_MOUNT_OPTS="ro"
+fi
+
 echo "[hub-loader] Mounting $(basename "$CHOSEN_IMG") to ${TARGET_SYSROOT} (EROFS, ro)..."
-if ! mount -t erofs -o loop,ro "$CHOSEN_IMG" "$TARGET_SYSROOT"; then
-    echo "[hub-loader] ERROR: Failed to loop-mount ${CHOSEN_IMG} to ${TARGET_SYSROOT}!" >&2
-    exec sh
+if ! mount -t erofs -o "$ROOT_MOUNT_OPTS" "$ROOT_MOUNT_DEV" "$TARGET_SYSROOT"; then
+    fail_boot "failed to mount ${ROOT_MOUNT_DEV} to ${TARGET_SYSROOT}"
 fi
 
 PERSIST_IMG="${HUB_MNT}/data/data.img"
 if [ -f "$PERSIST_IMG" ]; then
     echo "[hub-loader] Found persistent data loop file: ${PERSIST_IMG}"
     mkdir -p "${TARGET_SYSROOT}/data"
-    modprobe ext4 2>/dev/null || true
-    if mount -t ext4 -o loop,rw "$PERSIST_IMG" "${TARGET_SYSROOT}/data" 2>/dev/null; then
-        echo "[hub-loader] Mounted persistent storage: ${TARGET_SYSROOT}/data (ext4, rw)"
+    if mountpoint -q "${TARGET_SYSROOT}/data" 2>/dev/null; then
+        echo "[hub-loader] ${TARGET_SYSROOT}/data already mounted; skipping re-mount."
     else
-        echo "[hub-loader] WARNING: Failed to mount ${PERSIST_IMG} to ${TARGET_SYSROOT}/data!" >&2
+        modprobe ext4 2>/dev/null || true
+        if mount -t ext4 -o loop,rw "$PERSIST_IMG" "${TARGET_SYSROOT}/data" 2>/dev/null; then
+            echo "[hub-loader] Mounted persistent storage: ${TARGET_SYSROOT}/data (ext4, rw)"
+        else
+            echo "[hub-loader] WARNING: Failed to mount ${PERSIST_IMG} to ${TARGET_SYSROOT}/data!" >&2
+        fi
     fi
 fi
 

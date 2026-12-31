@@ -1196,6 +1196,9 @@ fn main() {
             "clone_newuser" => unsafe {
                 libc::syscall(libc::SYS_clone, libc::CLONE_NEWUSER as libc::c_ulong, 0);
             },
+            "clone_newnet" => unsafe {
+                libc::syscall(libc::SYS_clone, libc::CLONE_NEWNET as libc::c_ulong, 0);
+            },
             "clone3" => {
                 let rc = unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<u8>(), 0usize) };
                 if rc == -1 && nix::errno::Errno::last_raw() == libc::ENOSYS {
@@ -1216,6 +1219,31 @@ fn main() {
                     -1,
                     seccomp::IOCTL_TIOCSTI as libc::c_ulong,
                     &mut byte as *mut u8,
+                );
+            },
+            "tioclinux" => unsafe {
+                let mut byte = 0u8;
+                libc::syscall(
+                    libc::SYS_ioctl,
+                    -1,
+                    seccomp::IOCTL_TIOCLINUX as libc::c_ulong,
+                    &mut byte as *mut u8,
+                );
+            },
+            "pidfd_getfd" => unsafe {
+                libc::syscall(seccomp::SYS_PIDFD_GETFD as libc::c_long, -1, 0, 0);
+            },
+            "fsopen" => unsafe {
+                libc::syscall(
+                    seccomp::SYS_FSOPEN as libc::c_long,
+                    std::ptr::null::<libc::c_char>(),
+                    0,
+                );
+            },
+            "chroot" => unsafe {
+                libc::syscall(
+                    seccomp::SYS_CHROOT as libc::c_long,
+                    std::ptr::null::<libc::c_char>(),
                 );
             },
             "allowed" => {

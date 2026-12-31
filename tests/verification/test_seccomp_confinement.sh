@@ -28,7 +28,7 @@ else
     exit 1
 fi
 
-BANNED_SYSCALLS=("ptrace" "reboot" "keyctl" "bpf" "io_uring" "unshare" "setns" "userfaultfd" "mount" "process_vm_readv" "clone_newuser" "tiocsti")
+BANNED_SYSCALLS=("ptrace" "reboot" "keyctl" "bpf" "io_uring" "unshare" "setns" "userfaultfd" "mount" "process_vm_readv" "clone_newuser" "clone_newnet" "tiocsti" "tioclinux" "pidfd_getfd" "fsopen" "chroot")
 
 STAGE_IDX=2
 for sc in "${BANNED_SYSCALLS[@]}"; do
