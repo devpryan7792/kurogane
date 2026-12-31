@@ -109,9 +109,14 @@ pub fn init_vfs() -> Result<(), KuroganeError> {
         "/dev/shm",
         Some("tmpfs"),
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        NONE,
+        Some("mode=1777"),
     )
     .unwrap_or_default();
+    if let Ok(c_shm) = std::ffi::CString::new("/dev/shm") {
+        unsafe {
+            libc::chmod(c_shm.as_ptr(), 0o1777);
+        }
+    }
 
     fs::create_dir_all("/tmp").unwrap_or_default();
     let tmp_res = mount(
